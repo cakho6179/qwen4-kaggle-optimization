@@ -26,6 +26,8 @@ Note: a CLI-pushed GPU kernel may not inherit the notebook UI's "GPU T4 x2" acce
 
 Multi-account: pass `--acc accN` (skill `kaggle-multi-account`, fake-HOME per account) — e.g. `python launch.py serve --acc acc3` runs as noskaiser. Accounts that exhaust the 30 h/week GPU quota reject the push immediately; switch alias and retry.
 
+Stable endpoint/key across restarts (so saved client configs keep working): reuse an API key with `--api-key` or env `QWEN4_API_KEY`, and pin a public hostname with a Cloudflare named tunnel — set env `CLOUDFLARE_TUNNEL_TOKEN` + `QWEN4_TUNNEL_DOMAIN=qwen4.example.com` (or the `--tunnel-token/--tunnel-domain` flags) and the kernel runs `cloudflared tunnel run` instead of a random quick-tunnel URL. Diagnose any state with `python launch.py doctor` (Kaggle auth, kernel file, launch state, live endpoint health in one screen). For interactive use, `python chatbot/server.py` serves a local chat UI with a basic agentic tool loop in front of the endpoint (see `chatbot/README.md`); direct API access remains the primary integration path.
+
 ### Weight profiles (`launch.py serve --weights ...`)
 
 Explicit backbone + PLE-sidecar pairs (layouts verified on the HF tree API; shard 2 of split repos is the 10.73 GiB PLE table passed via `--ple`):

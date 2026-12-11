@@ -67,6 +67,8 @@ DEFAULT_CFG = {
     "api_key": "",              # generated if empty
     "ntfy_topic": "",           # optional: publish progress to ntfy.sh/<topic>
     "tunnel_protocol": "http2", # QUIC often fails to get an address on Kaggle GPU sessions
+    "tunnel_token": "",         # Cloudflare named-tunnel token (remote-managed); "" = quick tunnel (random URL per run)
+    "tunnel_domain": "",        # public hostname for the named tunnel, e.g. qwen4.example.com
 }
 if CFG is None:
     _cfg_file = Path(__file__).resolve().parent / "serve_config.json"
@@ -412,9 +414,19 @@ def self_test():
 
 
 def start_tunnel(protocol=None):
-    tunnel = subprocess.Popen([str(CLOUDFLARED), "tunnel", "--url", f"http://127.0.0.1:{PORT}",
-                               "--no-autoupdate", "--protocol", protocol or CFG.get("tunnel_protocol", "http2")],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if CFG.get("tunnel_token"):
+        # Named tunnel (remote-managed): public hostname is fixed by the
+        # Cloudflare dashboard config, so clients survive restarts.
+        tunnel = subprocess.Popen([str(CLOUDFLARED), "tunnel", "run", "--token", CFG["tunnel_token"]],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if CFG.get("tunnel_domain"):
+            threading.Thread(target=lambda: [log(f"[cloudflared] {ln.rstrip()}") for ln in tunnel.stdout],
+                             daemon=True).start()
+            return tunnel, f"https://{CFG['tunnel_domain'].strip('/')}"
+    else:
+        tunnel = subprocess.Popen([str(CLOUDFLARED), "tunnel", "--url", f"http://127.0.0.1:{PORT}",
+                                   "--no-autoupdate", "--protocol", protocol or CFG.get("tunnel_protocol", "http2")],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     pat = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
     lines = []
 
@@ -537,7 +549,9 @@ def main():
         time.sleep(2)
     if not CLOUDFLARED.exists():
         fetch_cloudflared()  # one synchronous retry
-    for attempt, proto in enumerate(dict.fromkeys([CFG.get("tunnel_protocol", "http2"), "quic", "http2"])):
+    _named = bool(CFG.get("tunnel_token") and CFG.get("tunnel_domain"))
+    _protos = [None] if _named else list(dict.fromkeys([CFG.get("tunnel_protocol", "http2"), "quic", "http2"]))
+    for attempt, proto in enumerate(_protos):
         if not CLOUDFLARED.exists():
             break
         try:
@@ -554,7 +568,7 @@ def main():
         time.sleep(3)
     if url:
         log(f"   your endpoint will be  {url}/v1   (not live yet - answers 502 until READY)")
-        publish("tunnel-url", endpoint=f"{url}/v1")
+        publish("tunnel-url", endpoint=f"{url}/v1", mode="named" if _named else "quick")
     else:
         publish("tunnel-failed", note=f"server still reachable inside the kernel on :{PORT}")
 

@@ -281,7 +281,9 @@ def cmd_serve(args):
     user = kaggle_username(args.user)
     slug = args.slug or DEFAULT_SLUG
     topic = "q4k-" + uuid.uuid4().hex[:20]
-    api_key = "sk-" + secrets.token_hex(16)
+    # Stable-key option: reuse QWEN4_API_KEY / --api-key across restarts so
+    # client configs (opencode/Codex/env) keep working when the endpoint rotates.
+    api_key = args.api_key or os.environ.get("QWEN4_API_KEY") or ("sk-" + secrets.token_hex(16))
     profile = resolve_profile(args.weights, custom_repo=args.weights_repo, custom_main=args.weights_main,
                               custom_ple=args.weights_ple, custom_ple_repo=args.weights_ple_repo,
                               model_name=args.model_name)
@@ -314,6 +316,8 @@ def cmd_serve(args):
         "llama_tag": args.llama_tag,
         "api_key": api_key,
         "ntfy_topic": topic,
+        "tunnel_token": args.tunnel_token or os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", ""),
+        "tunnel_domain": args.tunnel_domain or os.environ.get("QWEN4_TUNNEL_DOMAIN", ""),
     }
     src = KERNEL_SRC.read_text()
     src, n = re.subn(r"^CFG = None  # __LAUNCHER_CONFIG__.*$",
@@ -361,6 +365,11 @@ def load_state():
     return json.loads(STATE_FILE.read_text())
 
 
+def _new_events(events, since_ts):
+    """Events strictly newer than since_ts (status dedupe across calls)."""
+    return [(ts, ev) for ts, ev in events if ts > since_ts]
+
+
 def cmd_status(args):
     global ACC
     st = load_state()
@@ -368,13 +377,67 @@ def cmd_status(args):
     say(f"Kernel: {st['kernel']}")
     r = kaggle("kernels", "status", st["kernel"])
     say(((r.stdout or "") + (r.stderr or "")).strip())
-    events = read_events(st["topic"], int(time.time()) - 24 * 3600)
-    for _, ev in events[-8:]:
+    since = int(st.get("last_event_ts") or 0)
+    fetched = read_events(st["topic"], (since - 3600) if since else int(time.time()) - 24 * 3600)
+    fresh = _new_events(fetched, since) if since else fetched[-8:]
+    for _, ev in fresh[-20:]:
         render_event(ev, st.get("api_key", ""))
-    if any(ev.get("phase") == "ready" for _, ev in events):
-        say(f"API key: {st['api_key']}")
+    if fresh:
+        st["last_event_ts"] = max(ts for ts, _ in fresh)
+        try:
+            STATE_FILE.write_text(json.dumps(st))
+        except Exception:
+            pass
+    ready_evs = [ev for _, ev in fetched if ev.get("phase") == "ready" and ev.get("endpoint")]
+    if ready_evs and not st.get("endpoint"):
+        _remember_endpoint(ready_evs[-1]["endpoint"], ready_evs[-1].get("model", ""))
+        st = load_state()
+    if st.get("endpoint"):
+        say(f"Endpoint: {st['endpoint']}")
+        say(f"API key: {st.get('api_key', '')}")
+    elif any(ev.get("phase") == "ready" for _, ev in fetched):
+        say(f"API key: {st.get('api_key', '')}")
     if args.follow:
         watch(st["kernel"], st["topic"], st.get("api_key", ""))
+
+
+def cmd_doctor(args):
+    """One-shot environment check: Kaggle auth, kernel file, launch state, endpoint health."""
+    global ACC
+    ACC = args.acc
+    failures = []
+
+    def check(name, ok, detail=""):
+        print(f"[{'OK' if ok else 'FAIL'}] {name}" + (f" - {detail}" if detail else ""))
+        if not ok:
+            failures.append(name)
+
+    r = kaggle("config", "view")
+    out = (r.stdout or "") + (r.stderr or "")
+    m = re.search(r"username:\s*(\S+)", out)
+    check("kaggle auth", r.returncode == 0 and bool(m), m.group(1) if m else out.strip()[-120:])
+    check("serve kernel file", KERNEL_SRC.exists(), str(KERNEL_SRC))
+    check("default config", (HERE / "configs" / "default.yaml").exists(), str(HERE / "configs" / "default.yaml"))
+    if STATE_FILE.exists():
+        st = load_state()
+        check("launch state", True, f"kernel={st.get('kernel')} acc={st.get('acc') or 'main'}")
+        endpoint = st.get("endpoint", "")
+        if endpoint:
+            try:
+                req = urllib.request.Request(endpoint.rstrip("/") + "/models",
+                                             headers={"Authorization": f"Bearer {st.get('api_key', '')}"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    models = json.loads(resp.read().decode()).get("data", [])
+                check("endpoint health", resp.status == 200, f"{endpoint} models={len(models)}")
+            except Exception as e:
+                check("endpoint health", False, f"{endpoint} -> {type(e).__name__}: {e}")
+        else:
+            check("endpoint health", False, "no endpoint in state yet (serve not ready, or watcher has not seen READY)")
+    else:
+        check("launch state", False, f"no state file at {STATE_FILE} - run `launch.py serve` first")
+    print("DOCTOR", "ALL OK" if not failures else f"FAILURES: {', '.join(failures)}")
+    if failures:
+        sys.exit(1)
 
 
 def cmd_stop(args):
@@ -435,9 +498,21 @@ def main():
                    help="user/slug of a completed cache kernel ON THE SAME ACCOUNT whose output "
                         "(GGUF + manifest from cache/fetch_weights.py) mounts under /kaggle/input, "
                         "so weights load instantly instead of downloading from HF")
+    s.add_argument("--api-key", default=None,
+                   help="stable API key to reuse across restarts (default: env QWEN4_API_KEY or generated)")
+    s.add_argument("--tunnel-token", default=None,
+                   help="Cloudflare named-tunnel token (default: env CLOUDFLARE_TUNNEL_TOKEN); "
+                        "with --tunnel-domain the endpoint stays on your own domain instead of a random URL")
+    s.add_argument("--tunnel-domain", default=None,
+                   help="public hostname routed by the named tunnel, e.g. qwen4.example.com "
+                        "(default: env QWEN4_TUNNEL_DOMAIN)")
     s.set_defaults(fn=cmd_serve)
 
-    s = sub.add_parser("status", help="show current kernel status + recent events")
+    s = sub.add_parser("doctor", help="check Kaggle auth, local files, launch state and endpoint health")
+    s.add_argument("--acc", default=None, help="kaggle-multi-account alias (default: main account)")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("status", help="show current kernel status + any events since the last status call")
     s.add_argument("--follow", "-f", action="store_true", help="keep watching")
     s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")
     s.set_defaults(fn=cmd_status)
