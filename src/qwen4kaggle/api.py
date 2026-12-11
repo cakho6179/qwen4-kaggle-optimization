@@ -10,13 +10,8 @@ from typing import Any
 
 import requests
 
-# Public-API serving helpers, modelled on kaggle-tpu-lab
-# (qwen38-27b/kernel/serve_qwen38.py + launch.py): generate a per-run API key,
-# publish phase events to a random ntfy topic, open a Cloudflare quick tunnel
-# to the local llama-server, and print a READY banner with endpoint + key.
-# Improvement over the reference: the ready event does NOT carry the API key
-# (the launcher that generated it already holds it in its state file), so the
-# ntfy topic never leaks the secret.
+# Serving helpers (kaggle-tpu-lab pattern): API keys, ntfy progress events,
+# Cloudflare tunnels, READY banners. Ready events never carry the API key.
 
 CLOUDFLARED_LATEST_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")

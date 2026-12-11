@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""
-qwen4-kaggle launcher — serve Qwen4-35B-A3B on a free Kaggle GPU T4x2 from your
-terminal and get a public OpenAI-compatible endpoint. Modelled on
-kaggle-tpu-lab's launch.py (serve / status / stop, ntfy progress events).
+"""Terminal launcher: push kernel/serve_qwen4.py to Kaggle and follow it via ntfy events.
 
-    python launch.py serve                        # push kernel/serve_qwen4.py, watch it come up
-    python launch.py serve --context 32768        # smaller context = faster start
-    python launch.py serve --weights dymoo        # SG-IQ3_S pair instead of unsloth UD-IQ4_XS
-    python launch.py status                       # one-shot status + recent events
-    python launch.py stop                         # kill the GPU session
+    python launch.py serve [--acc accN] [--context 32768] [--weights uncensored]
+    python launch.py status | doctor | stop
 
-Requires the Kaggle CLI, authenticated:  pip install kaggle
-Only the Python standard library is used here.
+Requires the Kaggle CLI (`pip install kaggle`, authenticated). Stdlib only.
 """
 import argparse
 import json
@@ -27,29 +20,21 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-# kaggle_acc.py prints CLI output; kernel titles with non-ASCII (e.g. Vietnamese)
-# crash its cp1252 stdout on Windows. Force UTF-8 for child processes.
+# Force UTF-8 for child processes (kaggle_acc.py crashes on cp1252 with non-ASCII titles).
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 HERE = Path(__file__).resolve().parent
 KERNEL_SRC = HERE / "kernel" / "serve_qwen4.py"
 STATE_FILE = Path.home() / ".qwen4-kaggle.json"
 DEFAULT_SLUG = "qwen4-t4x2-serve"
-# Multi-account support (skill kaggle-multi-account): when --acc is given, every
-# Kaggle CLI call goes through kaggle_acc.py run <acc>, which points the CLI at
-# that account's fake HOME (~/.kaggle_accounts/homeN) — needed because CLI 2.x
-# reads ~/.kaggle/access_token before kaggle.json, so KAGGLE_CONFIG_DIR alone
-# does not switch identity.
+# With --acc, all Kaggle CLI calls go through kaggle_acc.py's fake-HOME routing
+# (CLI 2.x reads access_token before kaggle.json, so config-dir alone cannot switch).
 KAGGLE_ACC = Path.home() / ".claude" / "skills" / "kaggle-multi-account" / "scripts" / "kaggle_acc.py"
 ACC = None
 
 # Weight profiles: (repo, main GGUF, ple repo, ple file, served model id).
-# Split-layout repos put the PLE/engram table in shard 2 (10.73 GiB), passed
-# explicitly via --ple while the backbone goes to -m. Uncensored/abliterated
-# profiles are third-party re-quantizations of the same base weights (Apache-2.0
-# base); their outputs are the operator's responsibility. File layouts verified
-# against the HF tree API (2026-12-11). Kernel carries a mirror copy; a unit
-# test (tests/test_profiles.py) fails if the two drift apart.
+# Shard 2 of split repos is the PLE table, passed via --ple. Kernel mirrors
+# this table; tests/test_profiles.py fails if the two drift apart.
 UNSLOTH_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 ENGRAM_IQ4_NL = "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
 MODEL_PROFILES = {
@@ -281,8 +266,7 @@ def cmd_serve(args):
     user = kaggle_username(args.user)
     slug = args.slug or DEFAULT_SLUG
     topic = "q4k-" + uuid.uuid4().hex[:20]
-    # Stable-key option: reuse QWEN4_API_KEY / --api-key across restarts so
-    # client configs (opencode/Codex/env) keep working when the endpoint rotates.
+    # Stable key via --api-key/QWEN4_API_KEY keeps client configs valid across restarts.
     api_key = args.api_key or os.environ.get("QWEN4_API_KEY") or ("sk-" + secrets.token_hex(16))
     profile = resolve_profile(args.weights, custom_repo=args.weights_repo, custom_main=args.weights_main,
                               custom_ple=args.weights_ple, custom_ple_repo=args.weights_ple_repo,

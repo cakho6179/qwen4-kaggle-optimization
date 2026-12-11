@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
-"""Serve Qwen4-35B-A3B on a free Kaggle GPU T4x2 as a public OpenAI-compatible API.
+"""Serve Qwen4-35B-A3B on Kaggle GPU T4x2 as a public OpenAI-compatible API.
 
-Modelled on kaggle-tpu-lab's serve_qwen38.py (kernel script pushed by
-launch.py, or run as the last notebook cell via notebooks/Qwen4_Kaggle_Serve_API.ipynb):
-
-    env -> runtime (pinned prebuilt CUDA 12.8 llama.cpp) -> tunnel (cloudflared,
-    opened early so the URL is reserved while weights download) -> weights ->
-    llama-server -> READY banner -> self-test -> keepalive heartbeat ->
-    auto-shutdown after keepalive_min.
-
-Progress is logged as ``PHASE <name> {...}`` lines and, when CFG["ntfy_topic"]
-is set, pushed to ntfy.sh/<topic> for the terminal launcher to follow.
-The API key is deliberately NOT included in published events (the launcher
-that generated it holds it in its local state file); it is only printed in
-this kernel's own log / READY banner.
+Flow: env -> runtime -> tunnel -> weights -> llama-server -> READY ->
+self-test -> keepalive -> auto-shutdown. Progress is published as ntfy
+events (never carrying the API key); see launch.py / notebooks route.
 """
 import collections
 import glob
@@ -53,8 +43,7 @@ DEFAULT_CFG = {
     "ple_cpu": True,            # False = keep PLE table on GPU (only fits small quants, e.g. IQ2_XS whole-model)
     "extra_args": [],           # extra llama-server args appended verbatim, e.g. ["--cache-ram", "0"]
     "keepalive_min": 480,       # auto-shutdown guard; Kaggle GPU sessions cap at ~12h
-    # Explicit weight fields (launcher injects these from its profile registry;
-    # MODEL_PROFILES below is the notebook-route fallback mirror of launch.py).
+    # Weight fields injected by launch.py (MODEL_PROFILES below is the notebook fallback).
     "weights_label": "unsloth-iq4xs",
     "weights_repo": "unsloth/Qwen4-35B-A3B-GGUF",
     "weights_main": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -76,8 +65,7 @@ if CFG is None:
 _USER_CFG_KEYS = set(CFG)
 CFG = {**DEFAULT_CFG, **CFG}
 
-# Mirror of launch.py MODEL_PROFILES (tests/test_profiles.py fails on drift).
-# Used only when CFG carries no explicit weights_* fields (older configs).
+# Mirror of launch.py MODEL_PROFILES (drift-checked by tests/test_profiles.py).
 _U = "unsloth/Qwen4-35B-A3B-GGUF"
 _E = "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
 MODEL_PROFILES = {
@@ -291,15 +279,10 @@ def download_prebuilt(dest):
     if binary is None:
         raise RuntimeError(f"llama-server binary not found under {dest} after extracting {tag}")
     binary.chmod(0o755)
-    # The cudart tarball extracts into a SIBLING tree, and libggml-cuda.so
-    # (in .../lib/, not bin/) is what needs libcudart.so.12. Copy it into every
-    # directory that holds a libggml*.so* (plus the binary dir), under both its
-    # versioned name and the plain soname. Without this the server silently
-    # falls back to the CPU backend (~3-5 tok/s instead of ~50).
+    # Ship the full .so.12 family (cudart+cublas) beside libggml-cuda.so;
+    # without it ggml silently falls back to CPU (~3-5 tok/s).
     lib_dirs = {binary.parent} | {p.parent for p in dest.rglob("libggml*.so*")}
-    # The cudart tarball carries the whole .so.12 family (libcudart AND
-    # libcublas/libcublasLt); copying only libcudart leaves libggml-cuda.so
-    # unloadable. Copy every lib*.so.12* (plus any libcudart/libcublas*).
+    # Copy every lib*.so.12* from the cudart tarball (cudart + cublas family).
     cudart_libs = sorted({p for pat in ("lib*.so.12*", "libcudart.so*", "libcublas*.so*")
                           for p in dest.rglob(pat) if p.is_file()}, key=lambda p: p.name)
     for d in lib_dirs:
@@ -415,8 +398,7 @@ def self_test():
 
 def start_tunnel(protocol=None):
     if CFG.get("tunnel_token"):
-        # Named tunnel (remote-managed): public hostname is fixed by the
-        # Cloudflare dashboard config, so clients survive restarts.
+        # Named tunnel: hostname fixed by Cloudflare config, survives restarts.
         tunnel = subprocess.Popen([str(CLOUDFLARED), "tunnel", "run", "--token", CFG["tunnel_token"]],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if CFG.get("tunnel_domain"):
@@ -505,8 +487,7 @@ def main():
             binary = download_prebuilt(root / "llama")
             llama_env = _llama_env(binary, root / "llama")
         if CFG.get("nccl"):
-            # Prebuilt is built with NCCL support but Kaggle images ship no
-            # libnccl, so tensor reductions fall back to host memory. Vendor it.
+            # Vendor libnccl from pip (Kaggle images ship none).
             r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nvidia-nccl-cu12"],
                                capture_output=True, text=True, timeout=900)
             nccl_libs = [p for p in Path(sysconfig.get_paths()["purelib"]).rglob("libnccl.so.2") if p.is_file()]
@@ -605,8 +586,7 @@ def main():
         server_env["GGML_CUDA_P2P"] = "1"
     for k, v in (CFG.get("env_extra") or {}).items():
         server_env[str(k)] = str(v)
-    # Tensor mode is experimental (may be unimplemented for this arch on some
-    # builds): fall back to layer split once instead of failing the session.
+    # Experimental tensor mode: fall back to layer once on startup failure.
     split_attempts = [CFG.get("split_mode") or "layer"]
     if split_attempts[0] == "tensor":
         split_attempts.append("layer")

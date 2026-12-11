@@ -73,11 +73,7 @@ def simulate_cache_policies(trace: list[int], capacities: list[int]) -> list[dic
         # LRU
         lru: OrderedDict[int, None] = OrderedDict()
         lru_hits = 0
-        # LFU with deterministic LRU tie-breaking. v1 scanned the whole cache
-        # with min() on every miss (O(capacity) per miss); v2 keeps a lazy
-        # heap keyed by exactly the same (freq, last_seen) ordering, so victim
-        # choice is identical but eviction is O(log n) amortised. Stale heap
-        # entries are validated against current freq/last_seen before use.
+        # LFU via lazy heap on the same (freq, last_seen) ordering (O(log n) eviction).
         freq: Counter[int] = Counter()
         last_seen: dict[int, int] = {}
         lfu_set: set[int] = set()

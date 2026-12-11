@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
-"""Basic chatbot + tiny agentic loop in front of a Qwen4 Kaggle endpoint.
+"""Local web chatbot with a basic agentic tool loop (stdlib only).
 
-Stdlib only. The browser talks to this server; this server talks to the
-upstream OpenAI-compatible endpoint (llama-server locally or through the
-Cloudflare tunnel) with the API key kept server-side. The model can call
-three local tools (calculator, current_time, fetch_url); tool calls are
-executed here and fed back into the conversation for up to --max-rounds
-rounds. This is a personal/local tool: fetch_url runs on the machine hosting
-this server, so do not expose it to untrusted users.
-
-Examples:
-  python chatbot/server.py                                  # auto-use ~/.qwen4-kaggle.json (launch.py state)
-  python chatbot/server.py --upstream https://<tunnel>/v1 --key sk-... --port 7860
-Then open http://127.0.0.1:7860/
+The API key stays server-side; the model can call calculator / current_time /
+fetch_url tools executed locally. Personal-local use only (fetch_url runs on
+this machine). Configuration via flags, env vars, or ~/.qwen4-kaggle.json.
 """
 from __future__ import annotations
 

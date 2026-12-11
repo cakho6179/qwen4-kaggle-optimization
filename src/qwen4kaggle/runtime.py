@@ -15,16 +15,13 @@ LLAMA_CPP_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_MODEL_REPO = "dymoo/Qwen4-35B-A3B-GGUF"
 DEFAULT_PLE_REPOS = ["unsloth/Qwen4-35B-A3B-GGUF", "dymoo/Qwen4-35B-A3B-GGUF"]
 
-# Pinned prebuilt track (v2). CUDA 13.x llama.cpp builds abort on Kaggle T4
-# (driver 580: "PTX was compiled with an unsupported toolchain"); the CUDA 12.8
-# prebuilt releases are the configuration measured working on Kaggle T4x2
-# (mainaamos: b12977, 50.6 tok/s decode @204800 ctx; jaykayelo: b13004).
+# Pinned prebuilt track: CUDA 13.x builds abort on Kaggle T4 (driver 580 PTX
+# error); CUDA 12.8 prebuilt is the measured-working configuration.
 DEFAULT_LLAMA_TAG = "b13146"
 DEFAULT_CUDA_VERSION = "12.8"
 LLAMA_RELEASE_DOWNLOAD = "https://github.com/ggml-org/llama.cpp/releases/download"
 
-# Expanded vs v1: also keep token_embd / ngram tables on CPU (measured winner
-# on Kaggle T4x2), not just per_layer_token_embd.
+# Keep token_embd/ngram tables on CPU too (measured winner), not just per_layer_token_embd.
 DEFAULT_PLE_OVERRIDE = "per_layer_token_embd=CPU,token_embd.*=CPU,ngram.*=CPU"
 
 SPLIT_MODES = ("layer", "tensor", "row", "none")
