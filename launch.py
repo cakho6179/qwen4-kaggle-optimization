@@ -370,8 +370,8 @@ def cmd_serve(args):
     say("Pushed. Kaggle takes a few minutes to provision; the endpoint is usually live "
         f"~15 min after the kernel starts ({args.context}-token context, "
         f"{profile['label']} weights).")
-    say("Watching progress (Ctrl-C is safe — the server keeps running; "
-        "`python launch.py status` re-attaches, `... stop` kills it).")
+    say("Watching progress (Ctrl-C stops the kernel to save quota; "
+        "use --detach to only detach. `launch.py status` re-attaches, `... stop` kills it).")
     watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach)
 
 
