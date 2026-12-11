@@ -6,18 +6,55 @@ Python + the Kaggle CLI. The server auto-stops after `--keepalive-min`
 
 ## 0. Prerequisites
 
-- Kaggle account with **phone verification** (required for GPU + Internet).
-- Python 3.10+.
-- Kaggle CLI authenticated:
-  ```bash
-  pip install kaggle
-  # kaggle.com -> Settings -> API -> Create New Token, then place kaggle.json:
-  #   Linux/macOS: ~/.kaggle/kaggle.json
-  #   Windows:     %USERPROFILE%\.kaggle\kaggle.json
-  python -m kaggle config view   # should print your username
-  ```
+### 0.1 Kaggle account + API token (`kaggle.json`)
+
+1. Create/access your Kaggle account and complete **phone verification**
+   (Settings → Phone Verification). Without it, GPU sessions and Internet
+   access in kernels are disabled — pushes fail or sessions start CPU-only.
+2. Install the CLI: `pip install kaggle`
+3. On kaggle.com go to **Settings → API → Create New Token**. Your browser
+   downloads `kaggle.json` containing `{"username": "...", "key": "..."}`.
+   **Treat that file as a password**: never commit it, never paste it into
+   chats/issues, never `cat` it into logs.
+4. Place it where the CLI looks:
+   - Windows (PowerShell):
+     ```powershell
+     New-Item -ItemType Directory -Force "$env:USERPROFILE\.kaggle"
+     Move-Item "$env:USERPROFILE\Downloads\kaggle.json" "$env:USERPROFILE\.kaggle\kaggle.json"
+     ```
+   - Linux/macOS:
+     ```bash
+     mkdir -p ~/.kaggle
+     mv ~/Downloads/kaggle.json ~/.kaggle/kaggle.json
+     ```
+5. Verify (prints your username; do not print the key itself):
+   ```bash
+   python -m kaggle config view
+   python -m kaggle kernels list -m --page-size 1   # should list your kernels without auth errors
+   ```
+
+This repo's `.gitignore` already excludes `kaggle.json`, `access_token*`
+and `.kaggle/` so credentials cannot be committed by accident.
+
+### 0.2 Runtime prerequisites
+
+- Python 3.10+ and `git`.
 - Optional, for a stable public hostname: a domain on Cloudflare with a
-  named tunnel token (step 2).
+  named tunnel token (see "Stable hostname + key" in section 1).
+
+### 0.3 Optional: multiple Kaggle accounts
+
+Each account has its own weekly GPU quota (~30 h). To spread load, keep one
+`kaggle.json` per account under a per-account fake HOME and point the
+launcher at your multi-account helper script:
+
+```bash
+export KAGGLE_ACC_SCRIPT=/path/to/your/kaggle_acc.py   # optional helper, not bundled
+python launch.py serve --acc <alias>                    # e.g. --acc acc3
+```
+
+Without the helper, `--acc` fails with a clear message and the main account
+(`~/.kaggle/kaggle.json`) is used. Never store account keys inside this repo.
 
 ## 1. Serve a public API (terminal — recommended)
 
@@ -115,3 +152,31 @@ Kaggle T4x2. Uncensored equivalent: `--weights uncensored`.
 | Empty/short replies | Reasoning tokens consume `max_tokens`; raise it, or ask for a one-sentence answer |
 | `launch.py doctor` endpoint FAIL | Serve not ready yet, keepalive ended, or endpoint in state is stale — re-run serve |
 | CUDA OOM at startup | Lower `--context` and `--batch`; keep PLE on CPU (default) |
+
+## 7. Maintainers: publishing open-source updates
+
+The repo is public at https://github.com/cakho6179/qwen4-kaggle-optimization
+(code MIT; weights under their own upstream licenses). Internal notes live in
+`docs/` and `temp/`, both gitignored — they are never published.
+
+Release checklist:
+
+1. Run the full test suite and validator:
+   `PYTHONPATH=src python -m pytest tests -q` and `python scripts/validate_project.py`.
+2. Scan tracked files for secrets before committing (API keys, tokens,
+   absolute local paths). `.gitignore` already excludes `kaggle.json`,
+   `access_token*`, `~/.qwen4-kaggle.json` state, ledgers, bundles and
+   weights/artifacts — verify with `git status` before every commit.
+3. Regenerate notebooks after kernel/code changes:
+   `python scripts/build_notebook.py && python tools/pack_notebook.py`, then
+   refresh `SHA256SUMS.txt` for both notebooks.
+4. Commit with a concise message, push `main`, and tag releases:
+   ```bash
+   git tag -a v0.2.0 -m "v0.2.0: measured serving defaults + chatbot + fork bench"
+   git push origin main --tags
+   ```
+
+First-time GitHub setup on a new machine: install Git, clone the repo, and
+authenticate git over HTTPS (Git Credential Manager sign-in on first push)
+or install the GitHub CLI (`gh auth login`). Never commit the Kaggle token
+file (`kaggle.json`) — it belongs only in `~/.kaggle/` on the operator machine.
