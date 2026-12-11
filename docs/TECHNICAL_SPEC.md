@@ -73,32 +73,17 @@ The two files total approximately 29.8 GB. The IQ3_S model and IQ4_NL PLE are se
 
 ## 3. System architecture
 
-```text
-Prompt / API client
-        |
-        v
-llama-server (OpenAI-compatible endpoint)
-        |
-        +----------------------------+
-        |                            |
-        v                            v
-Backbone / MoE / MTP             PLE / Engram table
-GGUF IQ3_S                       GGUF IQ4_NL sidecar
-        |                            |
-        v                            v
-GPU 0: T4 16 GB                 CPU memory map / RAM
-GPU 1: T4 16 GB                 per_layer_token_embd=CPU
-        |                            |
-        +-------------+--------------+
-                      |
-                      v
-              Qwen4 generation
-                      |
-                      v
-              telemetry + benchmark
-                      |
-                      v
-              CSV / JSON / plots
+```mermaid
+flowchart TD
+    Client["API client / chatbot / coding agent"] -->|"HTTPS + API key"| Server["llama-server<br/>OpenAI-compatible endpoint"]
+    Server --> Backbone["Backbone / MoE / MTP<br/>GGUF spine (IQ4_XS default)"]
+    Server --> PLE["PLE / Engram table<br/>GGUF IQ4_NL sidecar"]
+    Backbone --> GPU["GPU 0 + GPU 1: Tesla T4 16 GB x2<br/>tensor or layer split"]
+    PLE --> CPU["CPU memory map / RAM<br/>per_layer_token_embd=CPU"]
+    GPU --> Gen["Qwen4 generation"]
+    CPU --> Gen
+    Gen --> Telemetry["telemetry + benchmark"]
+    Telemetry --> Outputs["CSV / JSON / plots"]
 ```
 
 ### Runtime choice

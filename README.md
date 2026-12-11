@@ -88,11 +88,31 @@ program in `fork/README.md`.
 
 ## How it works
 
-```
-launch.py ──push kernel──▶ Kaggle GPU T4x2 ──▶ kernel/serve_qwen4.py
-                                                    │  env → runtime → tunnel → weights → llama-server
-   local client ──HTTPS──▶ Cloudflare tunnel ──────┘        │
-   chatbot/server.py ──────▶ upstream API ◀── ntfy progress events ──┘
+```mermaid
+flowchart LR
+    subgraph Local["Local machine"]
+        CLI["launch.py<br/>serve · status · doctor · stop"]
+        Chat["chatbot/server.py<br/>Web UI + agentic tools"]
+        Client["Coding agents / SDK / curl"]
+    end
+    subgraph Kaggle["Kaggle GPU T4x2"]
+        Kernel["kernel/serve_qwen4.py<br/>env → runtime → tunnel → weights → llama-server"]
+        Cache["CPU cache kernels<br/>weights stay on Kaggle"]
+    end
+    subgraph Net["Internet"]
+        CF["Cloudflare Tunnel<br/>quick or named domain"]
+        NTFY["ntfy.sh<br/>progress events"]
+        HF["Hugging Face<br/>GGUF weights"]
+    end
+    CLI -->|"Kaggle CLI push"| Kernel
+    Cache -.->|"mount /kaggle/input"| Kernel
+    HF -.->|"download once, then cached"| Cache
+    HF -.->|"fallback download"| Kernel
+    Kernel -->|"register tunnel<br/>127.0.0.1:8080"| CF
+    Client -->|"HTTPS + API key"| CF
+    Chat -->|"HTTPS + API key"| CF
+    Kernel -.->|"phase events (no key)"| NTFY
+    NTFY -.->|"status / doctor"| CLI
 ```
 
 - Runtime: pinned prebuilt llama.cpp CUDA 12.8 (default tag `b13146`), or a
