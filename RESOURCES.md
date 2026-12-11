@@ -1,5 +1,7 @@
 # Resources inventory — accounts, Kaggle kernels, links
 
+This project on GitHub: https://github.com/cakho6179/qwen4-kaggle-optimization
+
 Compiled 2026-12-11. Ground rule (per user instruction): model weights and
 built artifacts live **only on Kaggle** (kernel outputs / datasets mounts);
 nothing model-sized is relayed to this local machine. Only small JSON
