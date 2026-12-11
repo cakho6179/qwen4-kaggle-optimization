@@ -42,7 +42,8 @@ DEFAULT_CFG = {
     "thread_batch": 4,
     "ple_cpu": True,            # False = keep PLE table on GPU (only fits small quants, e.g. IQ2_XS whole-model)
     "extra_args": [],           # extra llama-server args appended verbatim, e.g. ["--cache-ram", "0"]
-    "keepalive_min": 480,       # auto-shutdown guard; Kaggle GPU sessions cap at ~12h
+    "keepalive_min": 480,       # hard auto-shutdown cap; Kaggle GPU sessions cap at ~12h
+    "idle_stop_min": 15,        # stop after this many idle minutes (0 = disabled)
     # Weight fields injected by launch.py (MODEL_PROFILES below is the notebook fallback).
     "weights_label": "unsloth-iq4xs",
     "weights_repo": "unsloth/Qwen4-35B-A3B-GGUF",
@@ -379,6 +380,24 @@ def wait_healthy(proc, log_path, timeout=900):
     raise TimeoutError(f"llama-server not healthy within {timeout}s. Tail:\n{tail_of(log_path)}")
 
 
+def _idle_expired(last_active: float, now: float, idle_stop_min: int) -> bool:
+    return idle_stop_min > 0 and (now - last_active) >= idle_stop_min * 60
+
+
+def _slots_state():
+    """(any_processing, max_id_task) from GET /slots, or None when unavailable."""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/slots",
+                                     headers={"Authorization": f"Bearer {CFG['api_key']}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            slots = json.loads(r.read().decode())
+        processing = any(s.get("is_processing") for s in slots)
+        task = max((int(s.get("id_task", 0)) for s in slots), default=0)
+        return processing, task
+    except Exception:
+        return None
+
+
 def self_test():
     body = {"model": CFG["model_name"], "messages": [{"role": "user", "content": "Hello! Reply with just OK."}],
             "temperature": 0.0, "max_tokens": 32}
@@ -639,8 +658,12 @@ def main():
         publish("self-test-failed", cause=str(e)[:300])
 
     t_serve = time.time()
+    last_active = time.time()
+    last_task = -1
+    last_heartbeat_up = -1
+    idle_min = int(CFG.get("idle_stop_min") or 0)
     while time.time() - t_serve < CFG["keepalive_min"] * 60:
-        time.sleep(120)
+        time.sleep(60)
         if server.poll() is not None:
             tail = tail_of(root / "logs" / "llama_server.log")
             publish("stopped", cause="server-exit", tail=tail[-1500:])
@@ -649,8 +672,23 @@ def main():
             if tunnel is not None:
                 tunnel.terminate()
             sys.exit(1)
-        up = int((time.time() - t_serve) / 60)
-        if up % 10 < 2:
+        now = time.time()
+        state = _slots_state()
+        if state is not None:
+            processing, task = state
+            if processing or task != last_task:
+                last_active = now
+                last_task = task
+        if _idle_expired(last_active, now, idle_min):
+            publish("idle-shutdown", idle_min=idle_min, served_min=int((now - t_serve) // 60))
+            log(f"   idle for {idle_min} min - shutting down to save GPU quota")
+            server.terminate()
+            if tunnel is not None:
+                tunnel.terminate()
+            sys.exit(0)
+        up = int((now - t_serve) / 60)
+        if up - last_heartbeat_up >= 10:
+            last_heartbeat_up = up
             publish("heartbeat", up_min=up, endpoint=(f"{url}/v1" if url else None))
             log(f"   still serving ({up} min) - {endpoint}")
     publish("auto-shutdown", served_min=CFG["keepalive_min"])

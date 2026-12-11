@@ -37,5 +37,40 @@ class LaunchStateTests(unittest.TestCase):
         self.assertIn("abliterated", resolved["repo"])
 
 
+class StopKernelTests(unittest.TestCase):
+    def test_stop_kernel_deletes_with_yes(self):
+        calls = {}
+
+        class FakeResult:
+            returncode = 0
+            stdout = "deleted"
+            stderr = ""
+
+        def fake_kaggle(*args, **kwargs):
+            calls["args"] = args
+            calls["input_data"] = kwargs.get("input_data")
+            return FakeResult()
+
+        old = launch.kaggle
+        launch.kaggle = fake_kaggle
+        try:
+            self.assertTrue(launch.stop_kernel("someuser/qwen4-t4x2-serve"))
+        finally:
+            launch.kaggle = old
+        self.assertEqual(calls["args"], ("kernels", "delete", "someuser/qwen4-t4x2-serve"))
+        self.assertEqual(calls["input_data"], "yes\n")
+
+
+class IdleExpiryTests(unittest.TestCase):
+    def test_idle_expired(self):
+        spec = importlib.util.spec_from_file_location(
+            "qwen4_serve_kernel", REPO_ROOT / "kernel" / "serve_qwen4.py")
+        kernel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kernel)
+        self.assertFalse(kernel._idle_expired(1000.0, 1000.0 + 14 * 60, 15))
+        self.assertTrue(kernel._idle_expired(1000.0, 1000.0 + 15 * 60, 15))
+        self.assertFalse(kernel._idle_expired(1000.0, 1000.0 + 9999, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

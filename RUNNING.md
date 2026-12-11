@@ -73,7 +73,11 @@ Healthy startup prints phase progress (`env -> runtime-ready -> tunnel-url
 -> weights-downloaded -> serving -> ready`) and ends with a READY banner
 containing the endpoint URL and API key. Notes:
 
-- **GPU quota:** each account allows ~30 GPU-hours/week. If push fails with
+- **GPU quota:** each account allows ~30 GPU-hours/week. Two protections:
+  Ctrl-C during `serve` now **stops the kernel** (use `--detach` to only
+  detach the watcher), and the kernel itself auto-stops after
+  `--idle-stop-min` minutes without requests (default 15, `0` disables) —
+  in addition to the `--keepalive-min` hard cap. If push fails with
   "Maximum weekly GPU quota reached", retry with another account alias:
   `python launch.py serve --acc accN` (multi-account skill setup).
 - **Accelerator check:** after the first push, verify in the kernel UI that

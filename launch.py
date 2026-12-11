@@ -116,11 +116,12 @@ PHASE_TEXT = {
     "serving": "Server is HEALTHY.",
     "mtp-unsupported": "This build has no draft-mtp flags — serving without MTP.",
     "auto-shutdown": "Keepalive window ended — kernel shut down cleanly.",
+    "idle-shutdown": "Idle timeout — kernel shut down to save GPU quota.",
     "stopped": "Server exited unexpectedly.",
 }
 
 
-def kaggle(*args, capture=True):
+def kaggle(*args, capture=True, input_data=None):
     if ACC:
         if not KAGGLE_ACC.exists():
             sys.exit("Multi-account helper not found. Set KAGGLE_ACC_SCRIPT to your kaggle_acc.py path, "
@@ -128,11 +129,20 @@ def kaggle(*args, capture=True):
         cmd = [sys.executable, str(KAGGLE_ACC), "run", ACC, *args]
     else:
         cmd = [sys.executable, "-m", "kaggle", *args]
-    return subprocess.run(cmd, capture_output=capture, text=True)
+    return subprocess.run(cmd, capture_output=capture, text=True, input=input_data)
 
 
 def say(msg):
     print(time.strftime("[%H:%M] "), msg, flush=True)
+
+
+def stop_kernel(kernel_ref) -> bool:
+    """Delete a Kaggle kernel (terminates its GPU session, saving quota)."""
+    r = kaggle("kernels", "delete", kernel_ref, input_data="yes\n")
+    text = ((r.stdout or "") + (r.stderr or "")).strip()
+    if text:
+        say(text)
+    return r.returncode == 0
 
 
 def check_auth():
@@ -242,7 +252,7 @@ def _remember_endpoint(endpoint, model):
         pass
 
 
-def watch(kernel, topic, api_key=""):
+def watch(kernel, topic, api_key="", stop_on_interrupt=False):
     since = int(time.time()) - 600
     last_status = None
     seen_boot = False
@@ -272,8 +282,12 @@ def watch(kernel, topic, api_key=""):
                 last_status = status
             time.sleep(30)
     except KeyboardInterrupt:
-        say("Detached. The kernel keeps running — `python launch.py status` re-attaches, "
-            "`python launch.py stop` kills it.")
+        if stop_on_interrupt:
+            say("Interrupted — stopping the kernel to save GPU quota (use --detach to only detach)...")
+            stop_kernel(kernel)
+        else:
+            say("Detached. The kernel keeps running — `python launch.py status` re-attaches, "
+                "`python launch.py stop` kills it.")
 
 
 def cmd_serve(args):
@@ -308,6 +322,7 @@ def cmd_serve(args):
         "ple_cpu": not args.ple_on_gpu,
         "extra_args": shlex.split(args.extra_args or ""),
         "keepalive_min": args.keepalive_min,
+        "idle_stop_min": args.idle_stop_min,
         "weights_label": profile["label"],
         "weights_repo": profile["repo"],
         "weights_main": profile["main"],
@@ -357,7 +372,7 @@ def cmd_serve(args):
         f"{profile['label']} weights).")
     say("Watching progress (Ctrl-C is safe — the server keeps running; "
         "`python launch.py status` re-attaches, `... stop` kills it).")
-    watch(f"{user}/{slug}", topic, api_key)
+    watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach)
 
 
 def load_state():
@@ -446,9 +461,8 @@ def cmd_stop(args):
     st = load_state()
     ACC = args.acc or st.get("acc")
     say(f"Deleting kernel {st['kernel']} (terminates the GPU session)...")
-    p = subprocess.run([sys.executable, "-m", "kaggle", "kernels", "delete",
-                        st["kernel"]], input="yes\n", capture_output=True, text=True)
-    say((p.stdout + p.stderr).strip() or "done")
+    if not stop_kernel(st["kernel"]):
+        say("done (or already gone)")
 
 
 def main():
@@ -466,7 +480,11 @@ def main():
     s.add_argument("--batch", type=int, default=512)
     s.add_argument("--ubatch", type=int, default=128)
     s.add_argument("--kv", default="f16", choices=["f16", "q8_0", "q4_0"], help="KV cache type")
-    s.add_argument("--keepalive-min", type=int, default=480, help="auto-shutdown after this many minutes of serving")
+    s.add_argument("--keepalive-min", type=int, default=480, help="hard auto-shutdown cap after this many minutes of serving")
+    s.add_argument("--idle-stop-min", type=int, default=15,
+                   help="stop the kernel after this many idle minutes with no requests (0 disables; saves GPU quota)")
+    s.add_argument("--detach", action="store_true",
+                   help="Ctrl-C during serve only detaches the watcher (default: Ctrl-C also stops the kernel)")
     s.add_argument("--weights", default="unsloth-iq4xs",
                    help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
                         " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")
