@@ -1,0 +1,14 @@
+{
+  "comment": "Wave 1: one CPU kernel per account downloads one GGUF file from HF into /kaggle/working (split into <=8GiB chunks when >18GiB). Weights stay ON Kaggle: serve kernels on the same account mount the cache kernel output via kernel_sources (/kaggle/input/**) - never relayed to the local machine. Wave 2 duplicates the shared engram sidecar onto every remaining account.",
+  "files": [
+    {"key": "engram-iq4nl", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "file": "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "size_gb": 11.52, "dataset_slug": "qwen4-cache-engram-iq4nl", "accounts": ["acc1"]},
+    {"key": "unsloth-iq3s-core", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "file": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf", "size_gb": 18.28, "dataset_slug": "qwen4-cache-unsloth-iq3s-core", "accounts": ["acc2"]},
+    {"key": "dymoo-iq3s", "repo": "dymoo/Qwen4-35B-A3B-GGUF", "file": "Qwen4-35B-A3B-SG-IQ3_S.gguf", "size_gb": 18.28, "dataset_slug": "qwen4-cache-dymoo-iq3s", "accounts": ["acc3"]},
+    {"key": "sc117-abliterated-iq2xs-core", "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "file": "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf", "size_gb": 12.95, "dataset_slug": "qwen4-cache-sc117-iq2xs-core", "accounts": ["acc4"]},
+    {"key": "atomicchat-uncensored-iq3s-core", "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "file": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf", "size_gb": 19.56, "dataset_slug": "qwen4-cache-atomicchat-iq3s-core", "accounts": ["acc6"]},
+    {"key": "unsloth-iq4xs-core", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "file": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "size_gb": 20.52, "dataset_slug": "qwen4-cache-unsloth-iq4xs-core", "accounts": ["acc7"]},
+    {"key": "sc117-abliterated-iq4xs-core", "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "file": "UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf", "size_gb": 20.52, "dataset_slug": "qwen4-cache-sc117-iq4xs-core", "accounts": ["acc8"]},
+    {"key": "atomicchat-uncensored-iq2xs-core", "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "file": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf", "size_gb": 12.71, "dataset_slug": "qwen4-cache-atomicchat-iq2xs-core", "accounts": ["acc9"]}
+  ],
+  "wave2": "After wave-1 datasets are ready: duplicate engram-iq4nl onto acc2, acc3, acc4, acc6, acc7, acc8, acc9, main; then continue with remaining cores (unsloth-iq4xs & sc117 ple shard-2 files are the engram file itself for split packs)."
+}

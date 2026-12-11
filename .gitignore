@@ -1,0 +1,39 @@
+# Secrets and local machine state (never publish)
+.env
+*.key
+kaggle.json
+access_token
+access_token.*
+.kaggle/
+.qwen4-kaggle.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Generated bundles, outputs, ledgers (regenerable; may contain local paths)
+kaggle/kernels_generic/
+kaggle/outputs/
+kaggle_jobs.json
+cache/jobs.json
+cache/outputs/
+results/*
+!results/.gitkeep
+*.log
+
+# Model weights and binary artifacts (live on Kaggle, never in git)
+*.gguf
+*.gguf_file
+*.tar.gz
+
+# Upstream llama.cpp clone (fork source of truth is the remote; see fork/README.md)
+fork/llama.cpp/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

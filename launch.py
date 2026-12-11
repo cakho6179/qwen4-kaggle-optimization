@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""
+qwen4-kaggle launcher — serve Qwen4-35B-A3B on a free Kaggle GPU T4x2 from your
+terminal and get a public OpenAI-compatible endpoint. Modelled on
+kaggle-tpu-lab's launch.py (serve / status / stop, ntfy progress events).
+
+    python launch.py serve                        # push kernel/serve_qwen4.py, watch it come up
+    python launch.py serve --context 32768        # smaller context = faster start
+    python launch.py serve --weights dymoo        # SG-IQ3_S pair instead of unsloth UD-IQ4_XS
+    python launch.py status                       # one-shot status + recent events
+    python launch.py stop                         # kill the GPU session
+
+Requires the Kaggle CLI, authenticated:  pip install kaggle
+Only the Python standard library is used here.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+# kaggle_acc.py prints CLI output; kernel titles with non-ASCII (e.g. Vietnamese)
+# crash its cp1252 stdout on Windows. Force UTF-8 for child processes.
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
+HERE = Path(__file__).resolve().parent
+KERNEL_SRC = HERE / "kernel" / "serve_qwen4.py"
+STATE_FILE = Path.home() / ".qwen4-kaggle.json"
+DEFAULT_SLUG = "qwen4-t4x2-serve"
+# Multi-account support (skill kaggle-multi-account): when --acc is given, every
+# Kaggle CLI call goes through kaggle_acc.py run <acc>, which points the CLI at
+# that account's fake HOME (~/.kaggle_accounts/homeN) — needed because CLI 2.x
+# reads ~/.kaggle/access_token before kaggle.json, so KAGGLE_CONFIG_DIR alone
+# does not switch identity.
+KAGGLE_ACC = Path.home() / ".claude" / "skills" / "kaggle-multi-account" / "scripts" / "kaggle_acc.py"
+ACC = None
+
+# Weight profiles: (repo, main GGUF, ple repo, ple file, served model id).
+# Split-layout repos put the PLE/engram table in shard 2 (10.73 GiB), passed
+# explicitly via --ple while the backbone goes to -m. Uncensored/abliterated
+# profiles are third-party re-quantizations of the same base weights (Apache-2.0
+# base); their outputs are the operator's responsibility. File layouts verified
+# against the HF tree API (2026-12-11). Kernel carries a mirror copy; a unit
+# test (tests/test_profiles.py) fails if the two drift apart.
+UNSLOTH_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+ENGRAM_IQ4_NL = "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+MODEL_PROFILES = {
+    "unsloth-iq4xs": {"repo": UNSLOTH_REPO, "main": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                      "ple_repo": UNSLOTH_REPO, "ple": ENGRAM_IQ4_NL, "model_name": "qwen4-35b-a3b"},
+    "unsloth-iq3s": {"repo": UNSLOTH_REPO, "main": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+                     "ple_repo": UNSLOTH_REPO, "ple": ENGRAM_IQ4_NL, "model_name": "qwen4-35b-a3b"},
+    "dymoo-iq3s": {"repo": "dymoo/Qwen4-35B-A3B-GGUF", "main": "Qwen4-35B-A3B-SG-IQ3_S.gguf",
+                   "ple_repo": UNSLOTH_REPO, "ple": ENGRAM_IQ4_NL, "model_name": "qwen4-35b-a3b"},
+    "sc117-abliterated-iq4xs": {"repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                                "main": "UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+                                "ple_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                                "ple": "UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf",
+                                "model_name": "qwen4-35b-a3b-abliterated"},
+    "sc117-abliterated-iq2xs": {"repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                                "main": "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf",
+                                "ple_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                                "ple": "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf",
+                                "model_name": "qwen4-35b-a3b-abliterated"},
+    "atomicchat-uncensored-iq3s": {"repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                                   "main": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+                                   "ple_repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                                   "ple": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+                                   "model_name": "qwen4-35b-a3b-uncensored"},
+    "atomicchat-uncensored-iq2xs": {"repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                                    "main": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf",
+                                    "ple_repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                                    "ple": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00002-of-00002.gguf",
+                                    "model_name": "qwen4-35b-a3b-uncensored"},
+}
+PROFILE_ALIASES = {"unsloth": "unsloth-iq4xs", "dymoo": "dymoo-iq3s", "sc117": "sc117-abliterated-iq4xs",
+                   "atomicchat": "atomicchat-uncensored-iq3s",
+                   # Recommended uncensored pick: same UD-IQ4_XS quant tier as the
+                   # normal default, abliterated transplant (PLE/MTP untouched).
+                   "uncensored": "sc117-abliterated-iq4xs"}
+
+
+def resolve_profile(weights="unsloth-iq4xs", *, custom_repo=None, custom_main=None, custom_ple=None,
+                    custom_ple_repo=None, model_name=None):
+    """Resolve a weight profile (or custom repo/file override) to explicit fields."""
+    if custom_repo or custom_main:
+        if not (custom_repo and custom_main):
+            sys.exit("Custom weights need both --weights-repo and --weights-main")
+        resolved = {"label": "custom", "repo": custom_repo, "main": custom_main,
+                    "ple_repo": custom_ple_repo or custom_repo, "ple": custom_ple,
+                    "model_name": model_name or "qwen4-35b-a3b"}
+        if not resolved["ple"]:
+            sys.exit("Custom weights need --weights-ple (the PLE/engram sidecar file), "
+                     "or point --weights-repo/--weights-main at a single-file GGUF and pass it as both")
+        return resolved
+    key = PROFILE_ALIASES.get(weights, weights)
+    if key not in MODEL_PROFILES:
+        sys.exit(f"Unknown weights profile {weights!r}; choices: {sorted(MODEL_PROFILES)} or custom via --weights-repo/--weights-main/--weights-ple")
+    resolved = {"label": key, **MODEL_PROFILES[key]}
+    if model_name:
+        resolved["model_name"] = model_name
+    return resolved
+
+PHASE_TEXT = {
+    "install": "Downloading pinned prebuilt llama.cpp (CUDA 12.8, main + cudart)...",
+    "runtime-ready": "llama.cpp ready.",
+    "weights-download": "Downloading GGUF weights from Hugging Face (~5-10 min)...",
+    "weights-downloaded": "Weights downloaded.",
+    "server-launch": "Starting llama-server — loading weights onto both T4s (PLE table stays on CPU)...",
+    "serving": "Server is HEALTHY.",
+    "mtp-unsupported": "This build has no draft-mtp flags — serving without MTP.",
+    "auto-shutdown": "Keepalive window ended — kernel shut down cleanly.",
+    "stopped": "Server exited unexpectedly.",
+}
+
+
+def kaggle(*args, capture=True):
+    if ACC:
+        cmd = [sys.executable, str(KAGGLE_ACC), "run", ACC, *args]
+    else:
+        cmd = [sys.executable, "-m", "kaggle", *args]
+    return subprocess.run(cmd, capture_output=capture, text=True)
+
+
+def say(msg):
+    print(time.strftime("[%H:%M] "), msg, flush=True)
+
+
+def check_auth():
+    r = kaggle("kernels", "list", "-m", "--page-size", "1")
+    if r.returncode != 0:
+        sys.exit("Kaggle CLI is not working or not authenticated.\n"
+                 "Install with `pip install kaggle`, then put your API token in place\n"
+                 "(https://www.kaggle.com/settings -> Create New Token).\n\n"
+                 f"Error was:\n{(r.stderr or r.stdout).strip()}")
+
+
+def kaggle_username(cli_arg):
+    if cli_arg:
+        return cli_arg
+    r = kaggle("config", "view")
+    m = re.search(r"username[:=]\s*(\S+)", (r.stdout or "") + (r.stderr or ""))
+    if m and m.group(1) not in ("None", "-"):
+        return m.group(1).strip("'\"")
+    sys.exit("Could not detect your Kaggle username — pass it with --user <name>.")
+
+
+def read_events(topic, since):
+    try:
+        with urllib.request.urlopen(f"https://ntfy.sh/{topic}/json?poll=1&since={since}", timeout=15) as r:
+            body = r.read().decode()
+    except Exception:
+        return []
+    events = []
+    for line in body.splitlines():
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if entry.get("event") != "message":
+            continue
+        try:
+            events.append((entry["time"], json.loads(entry.get("message", "{}"))))
+        except Exception:
+            continue
+    return events
+
+
+def render_event(ev, api_key=""):
+    phase = ev.get("phase", "?")
+    if phase == "env":
+        say(f"Scratch {ev.get('scratch')} ({ev.get('free_gib')} GiB free), {ev.get('gpus')}x T4 visible.")
+    elif phase == "tunnel-url":
+        say(f"Endpoint URL reserved: {ev.get('endpoint')}  (not live yet — wait for READY)")
+    elif phase == "serving":
+        say(f"Server is HEALTHY after {ev.get('startup_secs', 0) // 60} min.")
+    elif phase == "ready":
+        print("\n" + "=" * 66)
+        print("  YOUR ENDPOINT IS LIVE" if ev.get("endpoint") else "  SERVER UP (local only - tunnel failed, see tunnel-failed event)")
+        print(f"  base URL : {ev.get('endpoint')}")
+        print(f"  API key  : {api_key}")
+        print(f"  model    : {ev['model']}   (context: {ev.get('max_model_len', '?')})")
+        print("=" * 66)
+        if not ev.get("endpoint"):
+            say("No public URL this run (tunnel failed inside the kernel). "
+                "Re-run serve to retry the tunnel; the server itself is up on the kernel's :8080.")
+            return
+        base = ev["endpoint"] if ev["endpoint"].endswith("/v1") else ev["endpoint"] + "/v1"
+        print(f"""
+Try it:
+  curl {base}/chat/completions -H "Authorization: Bearer $KEY" \\
+    -H "Content-Type: application/json" -d '{{
+      "model": "{ev['model']}",
+      "messages": [{{"role": "user", "content": "Hello!"}}]
+    }}'
+
+Or verify with:  python scripts/check_endpoint.py
+""")
+        say(f"The kernel keeps serving for up to {ev.get('keepalive_min', '?')} min. "
+            "Ctrl-C here does NOT stop it; use `python launch.py stop`.")
+    elif phase == "heartbeat":
+        say(f"Still serving ({ev.get('up_min', '?')} min up) — {ev.get('endpoint', '')}")
+    elif phase == "stopped" and (ev.get("cause") or ev.get("tail")):
+        say("Server exited unexpectedly." + (f" Cause: {ev['cause']}" if ev.get("cause") else ""))
+        if ev.get("tail"):
+            print("--- server error ---\n" + ev["tail"])
+    elif phase == "failed":
+        say(f"FAILED at step {ev.get('step', '?')}.")
+        if ev.get("step") == "no-t4x2":
+            say("Kaggle started this session without 2x T4. Nothing in the kernel can fix that: "
+                "set Accelerator = GPU T4 x2 in the kernel UI, then `launch.py stop` + `serve` again.")
+        if ev.get("cause"):
+            say(f"Root cause: {ev['cause']}")
+        if ev.get("hint"):
+            say(f"Hint: {ev['hint']}")
+        if ev.get("tail"):
+            print("--- last server output ---\n" + ev["tail"])
+        say("Full log: `python launch.py status` after the kernel exits, or the kernel page on kaggle.com.")
+    else:
+        text = PHASE_TEXT.get(phase)
+        say(text if text else f"{phase} {json.dumps({k: v for k, v in ev.items() if k != 'phase'})}")
+
+
+def _remember_endpoint(endpoint, model):
+    """Persist the live endpoint into the state file so local tools
+    (chatbot/server.py --from-state) can find it after the watcher exits."""
+    try:
+        st = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+        st["endpoint"] = endpoint
+        st["model"] = model
+        STATE_FILE.write_text(json.dumps(st))
+    except Exception:
+        pass
+
+
+def watch(kernel, topic, api_key=""):
+    since = int(time.time()) - 600
+    last_status = None
+    seen_boot = False
+    try:
+        while True:
+            for ts, ev in read_events(topic, since):
+                since = max(since, ts)
+                seen_boot = True
+                if ev.get("phase") == "ready" and ev.get("endpoint"):
+                    _remember_endpoint(ev["endpoint"], ev.get("model", ""))
+                render_event(ev, api_key)
+                if ev.get("phase") in ("failed", "auto-shutdown", "stopped"):
+                    return
+            since = max(since, int(time.time()) - 1) if seen_boot else since
+            r = kaggle("kernels", "status", kernel)
+            out = (r.stdout or "") + (r.stderr or "")
+            m = re.search(r'"KernelWorkerStatus\.(\w+)"', out)
+            status = m.group(1) if m else "UNKNOWN"
+            if status != last_status:
+                if status == "QUEUED":
+                    say("Kaggle: queued — waiting for a GPU T4 x2 slot...")
+                elif status == "RUNNING" and not seen_boot:
+                    say("Kaggle: provisioning the VM (a few minutes)...")
+                elif status in ("ERROR", "CANCELACKNOWLEDGED", "COMPLETE"):
+                    say(f"Kernel finished with status {status}.")
+                    return
+                last_status = status
+            time.sleep(30)
+    except KeyboardInterrupt:
+        say("Detached. The kernel keeps running — `python launch.py status` re-attaches, "
+            "`python launch.py stop` kills it.")
+
+
+def cmd_serve(args):
+    global ACC
+    ACC = args.acc
+    check_auth()
+    user = kaggle_username(args.user)
+    slug = args.slug or DEFAULT_SLUG
+    topic = "q4k-" + uuid.uuid4().hex[:20]
+    api_key = "sk-" + secrets.token_hex(16)
+    profile = resolve_profile(args.weights, custom_repo=args.weights_repo, custom_main=args.weights_main,
+                              custom_ple=args.weights_ple, custom_ple_repo=args.weights_ple_repo,
+                              model_name=args.model_name)
+    cfg = {
+        "context_size": args.context,
+        "mtp_depth": args.mtp,
+        "spec_type": args.spec_type,
+        "cuda_p2p": args.p2p,
+        "nccl": args.nccl,
+        "env_extra": dict(kv.split("=", 1) for kv in (args.env or []) if "=" in kv),
+        "mtp_file": args.mtp_file or "",
+        "mtp_repo": args.mtp_repo,
+        "batch_size": args.batch,
+        "ubatch_size": args.ubatch,
+        "kv_type": args.kv,
+        "load_mode": "none",
+        "split_mode": args.split,
+        "parallel": args.parallel,
+        "threads": args.threads,
+        "thread_batch": args.threads,
+        "ple_cpu": not args.ple_on_gpu,
+        "extra_args": shlex.split(args.extra_args or ""),
+        "keepalive_min": args.keepalive_min,
+        "weights_label": profile["label"],
+        "weights_repo": profile["repo"],
+        "weights_main": profile["main"],
+        "weights_ple_repo": profile["ple_repo"],
+        "weights_ple": profile["ple"],
+        "model_name": profile["model_name"],
+        "llama_tag": args.llama_tag,
+        "api_key": api_key,
+        "ntfy_topic": topic,
+    }
+    src = KERNEL_SRC.read_text()
+    src, n = re.subn(r"^CFG = None  # __LAUNCHER_CONFIG__.*$",
+                     f"CFG = {cfg!r}", src, count=1, flags=re.M)
+    if n != 1:
+        sys.exit(f"{KERNEL_SRC} is missing the __LAUNCHER_CONFIG__ line")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "serve_qwen4.py").write_text(src)
+        (td / "kernel-metadata.json").write_text(json.dumps({
+            "id": f"{user}/{slug}",
+            "title": slug,
+            "code_file": "serve_qwen4.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": "true",
+            "enable_gpu": "true",
+            "enable_tpu": "false",
+            "enable_internet": "true",
+            "dataset_sources": [],
+            "competition_sources": [], "kernel_sources": ([args.cache_kernel] if args.cache_kernel else []),
+            "model_sources": [],
+        }, indent=1))
+        say(f"Pushing kernel {user}/{slug} (needs GPU T4 x2 — verify the accelerator in the "
+            "kernel UI after push; the kernel fails loudly if it gets fewer than 2 T4s)...")
+        r = kaggle("kernels", "push", "-p", str(td))
+        out = (r.stdout or "") + (r.stderr or "")
+        if "successfully pushed" not in out:
+            sys.exit(f"Push failed:\n{out.strip()}")
+
+    STATE_FILE.write_text(json.dumps(
+        {"kernel": f"{user}/{slug}", "topic": topic, "api_key": api_key, "slug": slug, "acc": ACC}))
+    say("Pushed. Kaggle takes a few minutes to provision; the endpoint is usually live "
+        f"~15 min after the kernel starts ({args.context}-token context, "
+        f"{profile['label']} weights).")
+    say("Watching progress (Ctrl-C is safe — the server keeps running; "
+        "`python launch.py status` re-attaches, `... stop` kills it).")
+    watch(f"{user}/{slug}", topic, api_key)
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        sys.exit("No launch state found — run `python launch.py serve` first.")
+    return json.loads(STATE_FILE.read_text())
+
+
+def cmd_status(args):
+    global ACC
+    st = load_state()
+    ACC = args.acc or st.get("acc")
+    say(f"Kernel: {st['kernel']}")
+    r = kaggle("kernels", "status", st["kernel"])
+    say(((r.stdout or "") + (r.stderr or "")).strip())
+    events = read_events(st["topic"], int(time.time()) - 24 * 3600)
+    for _, ev in events[-8:]:
+        render_event(ev, st.get("api_key", ""))
+    if any(ev.get("phase") == "ready" for _, ev in events):
+        say(f"API key: {st['api_key']}")
+    if args.follow:
+        watch(st["kernel"], st["topic"], st.get("api_key", ""))
+
+
+def cmd_stop(args):
+    global ACC
+    st = load_state()
+    ACC = args.acc or st.get("acc")
+    say(f"Deleting kernel {st['kernel']} (terminates the GPU session)...")
+    p = subprocess.run([sys.executable, "-m", "kaggle", "kernels", "delete",
+                        st["kernel"]], input="yes\n", capture_output=True, text=True)
+    say((p.stdout + p.stderr).strip() or "done")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="push the serving kernel and watch it come up")
+    s.add_argument("--user", help="Kaggle username (auto-detected if possible)")
+    s.add_argument("--acc", default=None, help="kaggle-multi-account alias, e.g. acc3 (noskaiser); default: main account")
+    s.add_argument("--slug", default=None, help=f"kernel name (default: {DEFAULT_SLUG})")
+    s.add_argument("--context", type=int, default=204800,
+                   help="context length (default 204800, measured on T4x2; use 32768 for a quick test)")
+    s.add_argument("--mtp", type=int, default=2, choices=list(range(0, 17)),
+                   help="MTP draft depth (0 disables; depth>=2 + FlashAttention has open CUDA crash reports #33673)")
+    s.add_argument("--batch", type=int, default=512)
+    s.add_argument("--ubatch", type=int, default=128)
+    s.add_argument("--kv", default="f16", choices=["f16", "q8_0", "q4_0"], help="KV cache type")
+    s.add_argument("--keepalive-min", type=int, default=480, help="auto-shutdown after this many minutes of serving")
+    s.add_argument("--weights", default="unsloth-iq4xs",
+                   help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
+                        " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")
+    s.add_argument("--weights-repo", default=None, help="custom GGUF repo (with --weights-main)")
+    s.add_argument("--weights-main", default=None, help="custom backbone GGUF filename in --weights-repo")
+    s.add_argument("--weights-ple", default=None, help="custom PLE/engram sidecar filename")
+    s.add_argument("--weights-ple-repo", default=None, help="PLE sidecar repo (default: --weights-repo)")
+    s.add_argument("--model-name", default=None, help="served model id (default: from profile)")
+    s.add_argument("--split", default="tensor", choices=["layer", "tensor", "none"],
+                   help="multi-GPU split mode (tensor measured fastest; kernel auto-falls back to layer if unsupported)")
+    s.add_argument("--extra-args", default="",
+                   help="extra llama-server args appended verbatim, e.g. '--cache-ram 0 -bs'")
+    s.add_argument("--parallel", type=int, default=1,
+                   help="server slots (1 = single-stream latency; 2 = aggregate throughput across concurrent streams)")
+    s.add_argument("--threads", type=int, default=4,
+                   help="llama.cpp threads / threads-batch (Kaggle GPU = 4 vCPU; host-count default oversubscribes)")
+    s.add_argument("--ple-on-gpu", action="store_true",
+                   help="keep the PLE table on GPU instead of CPU (only fits small quants like IQ2_XS whole-model)")
+    s.add_argument("--llama-tag", default="b13146", help="pinned prebuilt llama.cpp release (CUDA 12.8); b13146 measured fastest on T4x2")
+    s.add_argument("--mtp-file", default="MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                   help="external MTP draft GGUF path in --mtp-repo, passed via -md (default Q8_0 measured best combo)")
+    s.add_argument("--mtp-repo", default="unsloth/Qwen4-35B-A3B-GGUF", help="repo holding --mtp-file")
+    s.add_argument("--p2p", action="store_true", help="set GGML_CUDA_P2P=1 for the server (tensor mode on PCIe; unset if unstable)")
+    s.add_argument("--nccl", action="store_true", help="pip-vendor libnccl (nvidia-nccl-cu12) so tensor reductions can use NCCL")
+    s.add_argument("--env", action="append", default=None, metavar="KEY=VAL",
+                   help="extra env var for llama-server (repeatable), e.g. --env GGML_CUDA_DISABLE_GRAPHS=1")
+    s.add_argument("--spec-type", default="draft-mtp", choices=["draft-mtp", "draft-dflash"],
+                   help="speculative backend (draft-dflash needs --mtp-file dflash gguf and --mtp 7..15; never combine types)")
+    s.add_argument("--cache-kernel", default=None,
+                   help="user/slug of a completed cache kernel ON THE SAME ACCOUNT whose output "
+                        "(GGUF + manifest from cache/fetch_weights.py) mounts under /kaggle/input, "
+                        "so weights load instantly instead of downloading from HF")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("status", help="show current kernel status + recent events")
+    s.add_argument("--follow", "-f", action="store_true", help="keep watching")
+    s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("stop", help="terminate the GPU session")
+    s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")
+    s.set_defaults(fn=cmd_stop)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

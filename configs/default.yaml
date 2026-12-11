@@ -1,0 +1,66 @@
+# v2 defaults. Mirrors qwen4kaggle.config.DEFAULT_CONFIG (the built-in
+# fallback when PyYAML/file is unavailable). Scratch root is probed at
+# runtime (/tmp, /kaggle/tmp, /kaggle/temp, /kaggle/working) - see
+# qwen4kaggle.system.choose_scratch_root.
+project:
+  name: qwen4-kaggle-optimization
+  seed: 42
+  root: /tmp/qwen4-kaggle
+
+model:
+  repo_id: dymoo/Qwen4-35B-A3B-GGUF
+  quant: IQ3_S
+  ple_repo_candidates:
+    - unsloth/Qwen4-35B-A3B-GGUF
+    - dymoo/Qwen4-35B-A3B-GGUF
+  ple_quant: IQ4_NL
+  context_size: 1024
+  max_new_tokens: 128
+
+runtime:
+  llama_tag: b13146          # pinned prebuilt CUDA 12.8, measured fastest on T4x2
+  cuda_version: "12.8"
+  cuda_arch: "75"
+  build_jobs: 2
+  gpu_layers: all
+  split_mode: layer
+  tensor_split: "1,1"
+  parallel: 1
+  batch_size: 512
+  ubatch_size: 128
+  flash_attention: true
+  kv_type: f16
+  load_mode: none
+  mtp_depth: 2
+  ple_override: per_layer_token_embd=CPU,token_embd.*=CPU,ngram.*=CPU
+
+benchmark:
+  warmup_runs: 2
+  repeats: 3
+  # layer vs tensor (row is deprecated upstream), MTP depth sweep
+  # (depth>=2 + FlashAttention has an open CUDA crash report, #33673),
+  # and the batch-size axis (mainaamos measured +45% decode 512->1024).
+  sweep:
+    - {name: layer_fa_b512_ctx1024, split_mode: layer, flash_attention: true, context_size: 1024, mtp_depth: 0, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: none}
+    - {name: tensor_fa_b512_ctx1024, split_mode: tensor, flash_attention: true, context_size: 1024, mtp_depth: 0, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: none}
+    - {name: layer_fa_b512_mtp2_ctx1024, split_mode: layer, flash_attention: true, context_size: 1024, mtp_depth: 2, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: none}
+    - {name: layer_fa_b512_mtp1_ctx1024, split_mode: layer, flash_attention: true, context_size: 1024, mtp_depth: 1, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: none}
+    - {name: layer_fa_b1024_mtp2_ctx1024, split_mode: layer, flash_attention: true, context_size: 1024, mtp_depth: 2, batch_size: 1024, ubatch_size: 256, kv_type: f16, load_mode: "none"}
+    - {name: layer_nofa_b512_ctx1024, split_mode: layer, flash_attention: false, context_size: 1024, mtp_depth: 0, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: "none"}
+    - {name: layer_fa_b512_ctx2048, split_mode: layer, flash_attention: true, context_size: 2048, mtp_depth: 0, batch_size: 512, ubatch_size: 128, kv_type: f16, load_mode: "none"}
+
+serve:
+  context_size: 204800
+  keepalive_min: 480
+  weights_label: unsloth-iq4xs
+  weights_repo: unsloth/Qwen4-35B-A3B-GGUF
+  weights_main: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+  weights_ple_repo: unsloth/Qwen4-35B-A3B-GGUF
+  weights_ple: engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+  split_mode: tensor
+  mtp_file: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+  port: 8080
+  mtp_depth: 2
+  batch_size: 512
+  ubatch_size: 128
+  kv_type: f16

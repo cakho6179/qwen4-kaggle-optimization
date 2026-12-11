@@ -1,0 +1,8 @@
+# Kaggle images already provide Python, PyTorch, CUDA runtime, NumPy and usually psutil.
+# Install/upgrade only the small Python-side dependencies required by the notebook.
+huggingface_hub>=0.27.0
+requests>=2.31.0
+psutil>=5.9.0
+pandas>=2.0.0
+matplotlib>=3.7.0
+PyYAML>=6.0
