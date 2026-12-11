@@ -20,16 +20,27 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-# Force UTF-8 for child processes (kaggle_acc.py crashes on cp1252 with non-ASCII titles).
+# Force UTF-8 for child processes (the account helper crashes on cp1252 with non-ASCII titles).
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 HERE = Path(__file__).resolve().parent
 KERNEL_SRC = HERE / "kernel" / "serve_qwen4.py"
 STATE_FILE = Path.home() / ".qwen4-kaggle.json"
 DEFAULT_SLUG = "qwen4-t4x2-serve"
-# With --acc, all Kaggle CLI calls go through kaggle_acc.py's fake-HOME routing
-# (CLI 2.x reads access_token before kaggle.json, so config-dir alone cannot switch).
-KAGGLE_ACC = Path.home() / ".claude" / "skills" / "kaggle-multi-account" / "scripts" / "kaggle_acc.py"
+# With --acc, Kaggle CLI calls go through an optional multi-account helper
+# script (fake-HOME routing; CLI 2.x reads access_token first, so config-dir
+# alone cannot switch identity). Set KAGGLE_ACC_SCRIPT to its path; otherwise
+# a helper is searched for under the home directory's skills folder.
+def _find_kaggle_acc() -> Path:
+    envp = os.environ.get("KAGGLE_ACC_SCRIPT", "")
+    if envp:
+        return Path(envp)
+    skills_dir = Path.home() / ".claude" / "skills"
+    hits = sorted(skills_dir.glob("*/scripts/kaggle_acc.py")) if skills_dir.exists() else []
+    return hits[0] if hits else Path("")
+
+
+KAGGLE_ACC = _find_kaggle_acc()
 ACC = None
 
 # Weight profiles: (repo, main GGUF, ple repo, ple file, served model id).
@@ -64,6 +75,9 @@ MODEL_PROFILES = {
                                     "ple_repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
                                     "ple": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00002-of-00002.gguf",
                                     "model_name": "qwen4-35b-a3b-uncensored"},
+    "golden-8gb": {"repo": "Da7em/Golden-Qwen4-35B-A3B-8GB-GGUF",
+                   "main": "Golden-Qwen4-35B-A3B-8GB-Q4.gguf",
+                   "ple_repo": UNSLOTH_REPO, "ple": ENGRAM_IQ4_NL, "model_name": "golden-qwen4-8gb"},
 }
 PROFILE_ALIASES = {"unsloth": "unsloth-iq4xs", "dymoo": "dymoo-iq3s", "sc117": "sc117-abliterated-iq4xs",
                    "atomicchat": "atomicchat-uncensored-iq3s",
@@ -108,6 +122,9 @@ PHASE_TEXT = {
 
 def kaggle(*args, capture=True):
     if ACC:
+        if not KAGGLE_ACC.exists():
+            sys.exit("Multi-account helper not found. Set KAGGLE_ACC_SCRIPT to your kaggle_acc.py path, "
+                     "or run without --acc on the main account.")
         cmd = [sys.executable, str(KAGGLE_ACC), "run", ACC, *args]
     else:
         cmd = [sys.executable, "-m", "kaggle", *args]
@@ -440,7 +457,7 @@ def main():
 
     s = sub.add_parser("serve", help="push the serving kernel and watch it come up")
     s.add_argument("--user", help="Kaggle username (auto-detected if possible)")
-    s.add_argument("--acc", default=None, help="kaggle-multi-account alias, e.g. acc3 (noskaiser); default: main account")
+    s.add_argument("--acc", default=None, help="multi-account alias, e.g. acc3; default: main account (requires KAGGLE_ACC_SCRIPT helper)")
     s.add_argument("--slug", default=None, help=f"kernel name (default: {DEFAULT_SLUG})")
     s.add_argument("--context", type=int, default=204800,
                    help="context length (default 204800, measured on T4x2; use 32768 for a quick test)")
@@ -493,7 +510,7 @@ def main():
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("doctor", help="check Kaggle auth, local files, launch state and endpoint health")
-    s.add_argument("--acc", default=None, help="kaggle-multi-account alias (default: main account)")
+    s.add_argument("--acc", default=None, help="multi-account alias (default: main account)")
     s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("status", help="show current kernel status + any events since the last status call")

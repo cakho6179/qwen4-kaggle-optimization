@@ -76,6 +76,7 @@ MODEL_PROFILES = {
     "sc117-abliterated-iq2xs": ("SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf", "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf", "qwen4-35b-a3b-abliterated"),
     "atomicchat-uncensored-iq3s": ("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf", "qwen4-35b-a3b-uncensored"),
     "atomicchat-uncensored-iq2xs": ("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00002-of-00002.gguf", "qwen4-35b-a3b-uncensored"),
+    "golden-8gb": ("Da7em/Golden-Qwen4-35B-A3B-8GB-GGUF", "Golden-Qwen4-35B-A3B-8GB-Q4.gguf", _U, _E, "golden-qwen4-8gb"),
 }
 _LEGACY_WEIGHTS = {"unsloth": "unsloth-iq4xs", "dymoo": "dymoo-iq3s"}
 

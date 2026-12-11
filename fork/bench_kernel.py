@@ -4,7 +4,7 @@ source for sm75 only, with NCCL vendored from the pip wheel, then bench
 llama-bench (pp512/tg128, layer vs tensor) against the official prebuilt
 b13146 binaries on the same T4x2 session and model.
 
-Run via kaggle-multi-account wrap/push, e.g.:
+Run via your Kaggle kernel wrapper/pusher, e.g.:
   python $S wrap fork/bench_kernel.py acc7 qwen4-forkbench --gpu -- --out {working}
   python $S push kaggle/kernels_generic/qwen4-forkbench-acc7 --acc acc7 --gpu
 ASCII only. Results land in {working}/results.json (kernel output, stays on Kaggle).

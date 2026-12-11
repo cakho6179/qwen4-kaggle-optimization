@@ -3,7 +3,7 @@
 working dir, optionally splitting it into <=8 GiB chunks (Kaggle kernel
 output is capped ~20 GB), and write a manifest.json next to the payload.
 
-Run on Kaggle via kaggle-multi-account wrap/push (one kernel per file per
+Run on Kaggle via your kernel wrapper/pusher (one kernel per file per
 account, many accounts in parallel). ASCII only. Args after `--` when wrapped:
   --repo <hf repo> --file <path in repo> --out {working} [--chunk-gib 8] [--no-hash]
 """

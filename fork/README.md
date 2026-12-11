@@ -74,7 +74,7 @@ M4. MoE GEMV sm75 tuning (mmvq variants for IQ2/IQ4 expert types): only
 
 ## How to run the M1 bench
 
-    S=~/.claude/skills/kaggle-multi-account/scripts/kaggle_acc.py
+    S="${KAGGLE_ACC_SCRIPT:-<path-to-your-multi-account-helper>}"
     python $S wrap fork/bench_kernel.py acc8 qwen4-forkbench --gpu -- --out {working}
     python $S push kaggle/kernels_generic/qwen4-forkbench-acc8 --acc acc8 --gpu
     # results: kernel output results.json (weights stay in /tmp, never relayed local)

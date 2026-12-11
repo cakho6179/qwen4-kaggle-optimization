@@ -5,7 +5,7 @@ llama-sm75.tar.gz (+ manifest.json). The tarball stays on Kaggle as this
 kernel's output; serve kernels mount it via kernel_sources and run the
 built llama-server instead of downloading the prebuilt release.
 
-Run via kaggle-multi-account wrap/push (CPU is enough: compile-bound):
+Run via your Kaggle kernel wrapper/pusher (CPU is enough: compile-bound):
   python $S wrap fork/build_artifact_kernel.py acc8 qwen4-build-sm75 -- --out {working}
   python $S push kaggle/kernels_generic/qwen4-build-sm75-acc8 --acc acc8
 ASCII only. Reuses the toolkit acquisition ladder from bench_kernel.py.

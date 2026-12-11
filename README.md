@@ -60,6 +60,7 @@ ggml silently falls back to ~3–5 tok/s CPU).
 |---|---|---|
 | **Normal (default)** | `unsloth-iq4xs` — UD-IQ4_XS + engram IQ4_NL | **56.4 / 48.7 tok/s** (tensor × b13146 × external MTP depth2) |
 | **Uncensored** | `uncensored` (= `sc117-abliterated-iq4xs`) | same quant tier as default; IQ2_XS sibling measured 49.0 / 43.3 |
+| Golden 8GB tiered | `golden-8gb` (Da7em, 4.852 bpw mixed Q8/Q6/Q5/Q4_K) | 46.7–51.2 stream / 51.3 predicted on T4x2 via llama.cpp after warmup; ~100 tok/s claim is SlenderEngine on RTX 4070-class hardware |
 
 Uncensored/abliterated profiles are third-party derivatives of the same
 Apache-2.0 base weights; their behavior is the operator's responsibility.
@@ -124,7 +125,7 @@ flowchart LR
   parallel CPU kernels (`cache/fetch_weights.py`, plan in `cache/plan.json`)
   and mounted via `kernel_sources` — they never leave Kaggle.
 - Multi-account: `--acc accN` routes every Kaggle CLI call through the
-  `kaggle-multi-account` skill's fake-HOME setup.
+  optional multi-account helper (`KAGGLE_ACC_SCRIPT`) with fake-HOME routing.
 
 ## Configuration
 
