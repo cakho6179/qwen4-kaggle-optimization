@@ -64,11 +64,11 @@ ggml silently falls back to ~3–5 tok/s CPU).
 Uncensored/abliterated profiles are third-party derivatives of the same
 Apache-2.0 base weights; their behavior is the operator's responsibility.
 All other profiles (IQ3_S, dymoo SG, AtomicChat AD, custom repo/files) are
-listed in `launch.py --help` and `docs/RESOURCES.md`.
+listed in `launch.py --help`.
 
 ## Measured results (Kaggle T4x2, 2026-12-11)
 
-Full table with methodology in `docs/TECHNICAL_SPEC.md` §10.2. Highlights
+Highlights from same-session measurements:
 (streaming 256-token prose / server `predicted_per_second` on code prompt):
 
 | Config | Streaming | Predicted |
@@ -124,7 +124,7 @@ flowchart LR
   parallel CPU kernels (`cache/fetch_weights.py`, plan in `cache/plan.json`)
   and mounted via `kernel_sources` — they never leave Kaggle.
 - Multi-account: `--acc accN` routes every Kaggle CLI call through the
-  `kaggle-multi-account` skill's fake-HOME setup (see `docs/RESOURCES.md`).
+  `kaggle-multi-account` skill's fake-HOME setup.
 
 ## Configuration
 
@@ -155,16 +155,18 @@ scripts/                   notebook generator, endpoint measures, validation
 tools/pack_notebook.py     generates the serve notebook from the kernel
 configs/default.yaml       benchmark/serve defaults (mirrored in code)
 tests/                     PYTHONPATH=src python -m pytest tests -q
-docs/                      technical spec, resource inventory, review
+RUNNING.md                 step-by-step run guide (serve, chatbot, benchmark, troubleshooting)
+docs/                      internal spec / inventory / review (local only, gitignored)
 ```
 
 ## Documentation
 
-- [Technical specification](docs/TECHNICAL_SPEC.md) — design, protocol, measured results
-- [Resources inventory](docs/RESOURCES.md) — accounts, Kaggle kernel links, external sources
-- [Review](docs/REVIEW.md) — strengths, weaknesses, fix status
+- [Running guide](RUNNING.md) — prerequisites, serve/chatbot/benchmark steps, troubleshooting
 - [Fork plan](fork/README.md) — sm75 milestones with bench gates
 - [Chatbot](chatbot/README.md) — UI, tools, safety notes
+
+The full technical specification, resource inventory and internal review are
+kept locally under `docs/` (gitignored, not published).
 
 ## Limitations
 

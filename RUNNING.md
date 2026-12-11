@@ -1,0 +1,117 @@
+# Running guide
+
+Everything runs on Kaggle's free GPU T4x2 tier; this machine only needs
+Python + the Kaggle CLI. The server auto-stops after `--keepalive-min`
+(default 480 min) so a forgotten session does not burn quota.
+
+## 0. Prerequisites
+
+- Kaggle account with **phone verification** (required for GPU + Internet).
+- Python 3.10+.
+- Kaggle CLI authenticated:
+  ```bash
+  pip install kaggle
+  # kaggle.com -> Settings -> API -> Create New Token, then place kaggle.json:
+  #   Linux/macOS: ~/.kaggle/kaggle.json
+  #   Windows:     %USERPROFILE%\.kaggle\kaggle.json
+  python -m kaggle config view   # should print your username
+  ```
+- Optional, for a stable public hostname: a domain on Cloudflare with a
+  named tunnel token (step 2).
+
+## 1. Serve a public API (terminal — recommended)
+
+```bash
+git clone https://github.com/cakho6179/qwen4-kaggle-optimization.git
+cd qwen4-kaggle-optimization
+
+python launch.py serve --context 32768     # quick test first (~15 min to READY)
+python launch.py status                    # progress + endpoint (only new events)
+python launch.py doctor                    # auth / state / endpoint health in one screen
+python scripts/check_endpoint.py           # smoke-test /v1/models + one chat call
+python launch.py stop                      # terminate the GPU session when done
+```
+
+Healthy startup prints phase progress (`env -> runtime-ready -> tunnel-url
+-> weights-downloaded -> serving -> ready`) and ends with a READY banner
+containing the endpoint URL and API key. Notes:
+
+- **GPU quota:** each account allows ~30 GPU-hours/week. If push fails with
+  "Maximum weekly GPU quota reached", retry with another account alias:
+  `python launch.py serve --acc accN` (multi-account skill setup).
+- **Accelerator check:** after the first push, verify in the kernel UI that
+  the accelerator is **GPU T4 x2**. The kernel fails loudly
+  (`step=no-t4x2`) if fewer than two T4s are visible.
+- **Full context:** drop `--context 32768` for the default 204800-token serve.
+
+### Stable hostname + key (optional, avoids client reconfig per restart)
+
+```bash
+# in Cloudflare: create a named tunnel, route your hostname to it, copy its token
+export CLOUDFLARE_TUNNEL_TOKEN=<token>
+export QWEN4_TUNNEL_DOMAIN=qwen4.example.com
+export QWEN4_API_KEY=<choose-a-stable-secret>
+python launch.py serve
+```
+
+Clients then always use `https://qwen4.example.com/v1` with the same key.
+
+## 2. Serve from a notebook
+
+1. Upload `notebooks/Qwen4_Kaggle_Serve_API.ipynb` to Kaggle.
+2. Settings: **Accelerator = GPU T4 x2**, **Internet = ON**.
+3. Edit the config cell if needed (context, weights profile, keepalive).
+4. Run All. The last cell is the server — leave it running; the READY banner
+   in its output shows endpoint + API key. Re-running the cell after a
+   timeout resumes serving; weights download only the first time per session.
+
+## 3. Chatbot UI
+
+After a serve is up (state file written by the launcher):
+
+```bash
+python chatbot/server.py            # auto-detects endpoint/key from ~/.qwen4-kaggle.json
+# open http://127.0.0.1:7860/
+```
+
+Or point it anywhere explicitly:
+`python chatbot/server.py --upstream https://<host>/v1 --key sk-... --port 7860`.
+The browser never sees the API key. The model can call local tools
+(calculator, current time, URL fetch) — untick **tools** to disable.
+See `chatbot/README.md` for details and safety notes.
+
+## 4. Benchmark route (M0-M4)
+
+Open `notebooks/Qwen4_Kaggle_M0_M4.ipynb`, set GPU T4 x2 + Internet ON, run
+top to bottom. Gates: M0 must see exactly two T4s and enough scratch space
+(probed across `/tmp`, `/kaggle/tmp`, `/kaggle/temp`, `/kaggle/working`);
+M2 smoke test must return text. Results land in the session workspace
+(`results/runtime_benchmark.csv`, `benchmark_report.md`, plots). In the
+setup cell you can set env vars such as `QWEN4_LLAMA_TAG`, `QWEN4_QUANT`,
+`QWEN4_MAIN_GGUF`/`QWEN4_PLE_GGUF` (attach files as a Kaggle Dataset instead
+of downloading), `QWEN4_REPEATS`, `QWEN4_WARMUP`.
+
+## 5. Verify performance
+
+```bash
+python scripts/measure_endpoint.py --base-url https://<host>/v1 --key sk-...
+python scripts/measure_concurrent.py --base-url https://<host>/v1 --key sk-... --streams 2
+```
+
+Reference (packaged default: tensor x b13146 x external MTP depth2,
+UD-IQ4_XS, ctx 32768): ~56 tok/s streaming single-stream measured on
+Kaggle T4x2. Uncensored equivalent: `--weights uncensored`.
+
+## 6. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `Maximum weekly GPU quota reached` at push | That account is out of GPU hours; use another `--acc` alias |
+| `FAILED step=no-t4x2` | Session has no 2xT4: set Accelerator = GPU T4 x2 and restart the session |
+| `tunnel-failed` event | Quick tunnel could not get a URL (network); just run serve again (tunnel now retries 3x); server still works locally inside the kernel |
+| Endpoint answers 502 | Tunnel is up but server not READY yet — wait for the READY banner |
+| `401` from clients | Wrong/rotated key: take it from `launch.py status` (or reuse a stable `--api-key`) |
+| Very slow generation (~3-5 tok/s) | CPU fallback: check the `runtime-diag` event (`ldd unresolved`) — must not happen with the packaged kernel |
+| Empty/short replies | Reasoning tokens consume `max_tokens`; raise it, or ask for a one-sentence answer |
+| `launch.py doctor` endpoint FAIL | Serve not ready yet, keepalive ended, or endpoint in state is stale — re-run serve |
+| CUDA OOM at startup | Lower `--context` and `--batch`; keep PLE on CPU (default) |

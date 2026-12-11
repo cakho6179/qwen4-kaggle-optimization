@@ -32,6 +32,9 @@ results/*
 # Upstream llama.cpp clone (fork source of truth is the remote; see fork/README.md)
 fork/llama.cpp/
 
+# Internal documentation (kept locally, not published)
+docs/
+
 # Local scratch (one-off diagnostics, state backups)
 temp/
 
