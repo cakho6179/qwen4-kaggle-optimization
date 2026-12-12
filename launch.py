@@ -537,7 +537,20 @@ def cmd_stop(args):
     st = load_state()
     ACC = args.acc or st.get("acc")
     say(f"Deleting kernel {st['kernel']} (terminates the GPU session)...")
-    fetch_kernel_log(st["kernel"], Path(os.environ.get("QWEN4_LOG_DIR") or "logs"))
+    log_dir = Path(os.environ.get("QWEN4_LOG_DIR") or "logs")
+    if fetch_kernel_log(st["kernel"], log_dir) is None:
+        # `kernels logs` is empty while a kernel is still running; persist the
+        # ntfy phase events instead so the run is still fully traceable locally.
+        try:
+            evs = read_events(st["topic"], 0)
+            if evs:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                p = log_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{st['kernel'].replace('/', '_')}-events.txt"
+                p.write_text("\n".join(f"{ts} {json.dumps(ev, ensure_ascii=False)}" for ts, ev in evs),
+                              encoding="utf-8")
+                say(f"Saved kernel events (live log unavailable): {p}")
+        except Exception:
+            pass
     if not stop_kernel(st["kernel"]):
         say("done (or already gone)")
 
