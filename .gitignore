@@ -6,6 +6,7 @@ access_token
 access_token.*
 .kaggle/
 .qwen4-kaggle.json
+.qwen4-kaggle-*.json
 
 # Python
 __pycache__/

@@ -85,11 +85,13 @@ full kernel log to `./logs/` on this machine and then **deletes the kernel**
 so nothing keeps billing quota (`--keep-on-exit` disables the auto-delete;
 `--log-dir` / `QWEN4_LOG_DIR` relocates logs). Notes:
 
-- **GPU quota:** each account allows ~30 GPU-hours/week. Two protections:
-  Ctrl-C during `serve` now **stops the kernel** (use `--detach` to only
-  detach the watcher), and the kernel itself auto-stops after
-  `--idle-stop-min` minutes without requests (default 15, `0` disables) —
-  in addition to the `--keepalive-min` hard cap. If push fails with
+- **GPU quota:** each account allows ~30 GPU-hours/week. Protections:
+  Ctrl-C during `serve` **stops the kernel** (use `--detach` to only detach
+  the watcher); when the kernel finishes on its own (keepalive cap or
+  failure) the launcher automatically saves its log locally and deletes the
+  kernel (`--keep-on-exit` disables the auto-delete). Idle auto-stop is
+  **off by default** — pass `--idle-stop-min 15` to stop after 15 idle
+  minutes. If push fails with
   "Maximum weekly GPU quota reached", retry with another account alias:
   `python launch.py serve --acc accN` (multi-account skill setup).
 - **Accelerator check:** after the first push, verify in the kernel UI that
@@ -118,12 +120,43 @@ Clients then always use `https://qwen4.example.com/v1` with the same key.
    in its output shows endpoint + API key. Re-running the cell after a
    timeout resumes serving; weights download only the first time per session.
 
-## 3. Chatbot UI
+### Startup time: where it goes and how to cut it
 
-After a serve is up (state file written by the launcher):
+Measured breakdown after a GPU slot is granted (queue wait excluded):
+provisioning ~1 min, runtime download ~1 min, weights download ~3 min
+(HF) or ~seconds (cache mount), model load + first-shape JIT ~2–4 min.
+Cut the weights leg by mounting that account's cache kernel(s), e.g.:
 
 ```bash
-python chatbot/server.py            # auto-detects endpoint/key from ~/.qwen4-kaggle.json
+# acc6 has AtomicChat IQ3_S core cached: weights load instantly, only the PLE sidecar downloads
+python launch.py serve --acc acc6 --weights atomicchat-uncensored-iq3s \
+    --cache-kernel lcdngth/qwen4-cache-atomicchat-iq3s
+```
+
+Known cache mounts per account are inventoried in `cache/plan.json`.
+If a slot is slow to arrive on one account, push the same serve on a second
+account in parallel and keep whichever becomes READY first (delete the other).
+
+## 3. Chatbot UI
+
+**One command is enough:** `python launch.py serve` starts the kernel
+**and** the local chatbot — as soon as the endpoint goes live the launcher
+prints `Chatbot UI: http://127.0.0.1:7860/` and opens the UI for you to
+chat in (type, Enter; leave **tools** ticked for calculator/time/fetch).
+The chatbot stops together with the watcher when the kernel stops or you
+Ctrl-C; with `--detach` it keeps running because the kernel keeps serving.
+Options: `--no-chatbot` to skip the UI, `--chatbot-port 8000` to move it.
+Re-attach later with `python launch.py status --follow --with-chatbot`.
+Every exchange is appended to a fresh `logs/chatbot-<timestamp>.jsonl`
+on this machine (prompts, tool calls, replies, usage).
+
+Running the chatbot on its own still works — it auto-detects
+endpoint/key/model from the launcher state (`~/.qwen4-kaggle.json`, or the
+newest `~/.qwen4-kaggle-<acc>.json` after a `--acc` serve; refresh with
+`python launch.py status` if it says no endpoint was found):
+
+```bash
+python chatbot/server.py
 # open http://127.0.0.1:7860/
 ```
 

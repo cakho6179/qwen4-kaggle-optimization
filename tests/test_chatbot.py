@@ -2,6 +2,7 @@ import importlib.util
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from datetime import datetime
@@ -68,6 +69,32 @@ class AgenticLoopTests(unittest.TestCase):
         self.assertEqual(events[0]["result"], "42")
         self.assertEqual(events[1]["text"], "42")
         self.assertEqual(events[2]["usage"], {"prompt_tokens": 22, "completion_tokens": 8})
+
+
+class StateDiscoveryTests(unittest.TestCase):
+    def test_fallback_to_newest_per_account_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".qwen4-kaggle-acc3.json").write_text(json.dumps({
+                "endpoint": "https://old.example.com/v1", "api_key": "sk-old", "model": "m1"}))
+            time.sleep(0.02)
+            (root / ".qwen4-kaggle-acc4.json").write_text(json.dumps({
+                "endpoint": "https://new.example.com/v1", "api_key": "sk-new", "model": "m2"}))
+            cfg, path = chatbot.find_state_config(root / ".qwen4-kaggle.json")
+            self.assertEqual(cfg["endpoint"], "https://new.example.com/v1")
+            self.assertEqual(path.name, ".qwen4-kaggle-acc4.json")
+
+    def test_primary_state_with_endpoint_wins(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            primary = root / ".qwen4-kaggle.json"
+            primary.write_text(json.dumps({
+                "endpoint": "https://main.example.com/v1", "api_key": "sk-main"}))
+            (root / ".qwen4-kaggle-acc4.json").write_text(json.dumps({
+                "endpoint": "https://new.example.com/v1", "api_key": "sk-new"}))
+            cfg, path = chatbot.find_state_config(primary)
+            self.assertEqual(cfg["api_key"], "sk-main")
+            self.assertEqual(path, primary)
 
 
 class ChatbotLogTests(unittest.TestCase):

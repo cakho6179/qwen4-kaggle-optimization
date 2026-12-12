@@ -43,7 +43,7 @@ DEFAULT_CFG = {
     "ple_cpu": True,            # False = keep PLE table on GPU (only fits small quants, e.g. IQ2_XS whole-model)
     "extra_args": [],           # extra llama-server args appended verbatim, e.g. ["--cache-ram", "0"]
     "keepalive_min": 480,       # hard auto-shutdown cap; Kaggle GPU sessions cap at ~12h
-    "idle_stop_min": 15,        # stop after this many idle minutes (0 = disabled)
+    "idle_stop_min": 0,         # stop after this many idle minutes (0 = disabled, the default)
     # Weight fields injected by launch.py (MODEL_PROFILES below is the notebook fallback).
     "weights_label": "unsloth-iq4xs",
     "weights_repo": "unsloth/Qwen4-35B-A3B-GGUF",

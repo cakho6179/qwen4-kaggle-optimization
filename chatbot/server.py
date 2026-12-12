@@ -324,6 +324,28 @@ def load_state_config(state_path: Path) -> dict:
     return {}
 
 
+def find_state_config(state_path: Path):
+    """State config plus the file it came from. Falls back to the newest
+    per-account state file (~/.qwen4-kaggle-<acc>.json) with an endpoint when
+    the default file has none (e.g. after `serve --acc acc3`)."""
+    state_path = Path(state_path)
+    primary = load_state_config(state_path)
+    if primary.get("endpoint"):
+        return primary, state_path
+    try:
+        cands = sorted(state_path.parent.glob(".qwen4-kaggle*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        cands = []
+    for cand in cands:
+        if cand == state_path:
+            continue
+        cfg = load_state_config(cand)
+        if cfg.get("endpoint"):
+            return cfg, cand
+    return primary, state_path
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--upstream", default=os.environ.get("QWEN4_API_BASE", ""))
@@ -339,13 +361,18 @@ def main():
     args = ap.parse_args()
 
     upstream_url, key, model = args.upstream, args.key, args.model
+    state_path_used = Path(args.state)
     if not upstream_url or not key:
-        state = load_state_config(Path(args.state))
+        state, state_path_used = find_state_config(Path(args.state))
         upstream_url = upstream_url or state.get("endpoint", "")
         key = key or state.get("api_key", "")
         model = model or state.get("model", "")
     if not upstream_url:
-        ap.error("no upstream endpoint: pass --upstream https://<tunnel>/v1 or run launch.py serve first (state file)")
+        ap.error("no upstream endpoint found. Run `python launch.py serve` "
+                 "(the chatbot UI starts with it automatically), refresh the "
+                 "state with `python launch.py status`, or pass "
+                 "--upstream https://<tunnel>/v1 --key sk-... "
+                 f"(looked in {state_path_used} and per-account state files beside it)")
     upstream = Upstream(upstream_url, key, model)
     log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
     handler_cls = make_handler(upstream, not args.no_tools, log_dir=log_dir)

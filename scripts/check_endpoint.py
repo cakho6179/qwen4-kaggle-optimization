@@ -23,6 +23,30 @@ def call(method, url, key, payload=None, timeout=180):
         return json.loads(r.read().decode())
 
 
+def load_state(state_path: Path) -> dict:
+    """State from the given file; if it has no endpoint/key, fall back to the
+    newest per-account state file beside it (~/.qwen4-kaggle-<acc>.json)."""
+    def read(p: Path) -> dict:
+        try:
+            return json.loads(p.read_text())
+        except Exception:
+            return {}
+    cfg = read(state_path)
+    if cfg.get("endpoint") and cfg.get("api_key"):
+        return cfg
+    try:
+        cands = sorted(state_path.parent.glob(".qwen4-kaggle*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        cands = []
+    for cand in cands:
+        if cand != state_path:
+            alt = read(cand)
+            if alt.get("endpoint") and alt.get("api_key"):
+                return alt
+    return cfg
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base-url", help="API base, e.g. https://abc.trycloudflare.com/v1")
@@ -34,11 +58,13 @@ def main():
 
     base, key, model = args.base_url, args.key, args.model
     if not base or not key:
-        state = json.loads(Path(args.state).read_text())
-        key = key or state["api_key"]
-        if not base:
-            sys.exit("No --base-url given and the state file does not store one; "
-                     "copy the endpoint from the READY banner / `launch.py status`.")
+        state = load_state(Path(args.state))
+        key = key or state.get("api_key", "")
+        base = base or state.get("endpoint", "")
+        model = state.get("model") or model
+        if not base or not key:
+            sys.exit("No endpoint/API key found: pass --base-url https://<tunnel>/v1 --key sk-..., "
+                     "or run `python launch.py serve` and refresh state with `python launch.py status` first.")
     base = base.rstrip("/")
     if not base.endswith("/v1"):
         base += "/v1"

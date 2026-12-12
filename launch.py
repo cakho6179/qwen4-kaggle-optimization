@@ -312,23 +312,88 @@ Or verify with:  python scripts/check_endpoint.py
         say(text if text else f"{phase} {json.dumps({k: v for k, v in ev.items() if k != 'phase'})}")
 
 
+def _state_file_for(acc=None) -> Path:
+    """Per-account state file (default ~/.qwen4-kaggle.json). Parallel serves
+    on different accounts must not clobber each other's endpoint/key."""
+    if acc:
+        return STATE_FILE.parent / f".qwen4-kaggle-{acc}.json"
+    return STATE_FILE
+
+
 def _remember_endpoint(endpoint, model):
     """Persist the live endpoint into the state file so local tools
-    (chatbot/server.py --from-state) can find it after the watcher exits."""
+    (chatbot/server.py) can find it after the watcher exits."""
     try:
-        st = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+        path = _state_file_for(ACC)
+        st = json.loads(path.read_text()) if path.exists() else {}
         st["endpoint"] = endpoint
         st["model"] = model
-        STATE_FILE.write_text(json.dumps(st))
+        path.write_text(json.dumps(st))
     except Exception:
         pass
 
 
-def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None):
+def _spawn_chatbot(endpoint, api_key, port, log_dir):
+    """Start the local chatbot UI against a live endpoint; returns Popen or None."""
+    if not port or not endpoint:
+        return None
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    out_path = log_dir / f"chatbot-{time.strftime('%Y%m%d-%H%M%S')}.out"
+    out_fh = open(out_path, "a", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / "chatbot" / "server.py"),
+             "--upstream", endpoint, "--key", api_key or "",
+             "--port", str(port), "--log-dir", str(log_dir)],
+            stdout=out_fh, stderr=subprocess.STDOUT)
+    except OSError as e:
+        out_fh.close()
+        say(f"Could not start chatbot UI ({type(e).__name__}: {e}). "
+            "Start it manually later: python chatbot/server.py")
+        return None
+    out_fh.close()  # child holds its own duplicated handle; parent must not leak it
+    say(f"Chatbot UI: http://127.0.0.1:{port}/ (log: {out_path})")
+    return proc
+
+
+def _terminate_proc(proc, timeout=5):
+    """Terminate a child process if still running (escalates to kill)."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def _ensure_chatbot(proc, endpoint, api_key, port, log_dir):
+    """Return a running chatbot process for endpoint, (re)starting if needed."""
+    if not port or not endpoint:
+        return proc
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                return proc
+        except Exception:
+            pass
+    return _spawn_chatbot(endpoint, api_key, port, log_dir or Path("logs"))
+
+
+def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None, chatbot_port=None):
     since = int(time.time()) - 600
     last_status = None
     seen_boot = False
     cleaned = False
+    chatbot_proc = None
+    detached = False
 
     def _cleanup():
         nonlocal cleaned
@@ -345,6 +410,9 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
                 if ev.get("phase") == "ready" and ev.get("endpoint"):
                     _remember_endpoint(ev["endpoint"], ev.get("model", ""))
                 render_event(ev, api_key)
+                if ev.get("phase") in ("tunnel-url", "ready", "heartbeat") and ev.get("endpoint"):
+                    chatbot_proc = _ensure_chatbot(chatbot_proc, ev["endpoint"], api_key,
+                                                   chatbot_port, log_dir)
                 if ev.get("phase") in ("failed", "auto-shutdown", "idle-shutdown", "stopped"):
                     _cleanup()
                     return
@@ -369,8 +437,20 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
             say("Interrupted — saving log and stopping the kernel to save GPU quota (use --detach to only detach)...")
             cleanup_kernel(kernel, log_dir or Path("logs"), delete=True)
         else:
+            detached = True
             say("Detached. The kernel keeps running — `python launch.py status` re-attaches, "
                 "`python launch.py stop` kills it.")
+    finally:
+        # Chatbot lives with the watcher: stopped when the kernel stops or the
+        # watcher stops it, but left running when detached (kernel still up).
+        if not detached and chatbot_proc is not None:
+            try:
+                alive = chatbot_proc.poll() is None
+            except Exception:
+                alive = False
+            if alive:
+                say("Stopping local chatbot UI.")
+            _terminate_proc(chatbot_proc)
 
 
 def cmd_serve(args):
@@ -446,7 +526,7 @@ def cmd_serve(args):
             "enable_tpu": "false",
             "enable_internet": "true",
             "dataset_sources": [],
-            "competition_sources": [], "kernel_sources": ([args.cache_kernel] if args.cache_kernel else []),
+            "competition_sources": [], "kernel_sources": (args.cache_kernel or []),
             "model_sources": [],
         }, indent=1))
         say(f"Pushing kernel {user}/{slug} (needs GPU T4 x2 — verify the accelerator in the "
@@ -456,21 +536,55 @@ def cmd_serve(args):
         if "successfully pushed" not in out:
             sys.exit(f"Push failed:\n{out.strip()}")
 
-    STATE_FILE.write_text(json.dumps(
+    _state_file_for(ACC).write_text(json.dumps(
         {"kernel": f"{user}/{slug}", "topic": topic, "api_key": api_key, "slug": slug, "acc": ACC}))
     say("Pushed. Kaggle takes a few minutes to provision; the endpoint is usually live "
         f"~15 min after the kernel starts ({args.context}-token context, "
         f"{profile['label']} weights).")
+    if getattr(args, "with_chatbot", True):
+        say(f"Local chatbot UI will start at http://127.0.0.1:{args.chatbot_port}/ "
+            "once the endpoint is live (--no-chatbot to disable).")
     say("Watching progress (Ctrl-C stops the kernel to save quota; "
         "use --detach to only detach. `launch.py status` re-attaches, `... stop` kills it).")
     watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach,
-          cleanup=not args.keep_on_exit, log_dir=log_dir)
+          cleanup=not args.keep_on_exit, log_dir=log_dir,
+          chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", True) else None))
 
 
-def load_state():
-    if not STATE_FILE.exists():
-        sys.exit("No launch state found — run `python launch.py serve` first.")
-    return json.loads(STATE_FILE.read_text())
+def _resolve_state_file(acc=None) -> Path:
+    """Resolve the state file to read: the per-account file when acc is given
+    (falling back to a legacy default file written for that account), else the
+    default file, else the newest per-account file (single-serve UX)."""
+    if acc:
+        path = _state_file_for(acc)
+        if path.exists():
+            return path
+        if STATE_FILE.exists():
+            try:
+                if json.loads(STATE_FILE.read_text()).get("acc") == acc:
+                    return STATE_FILE
+            except Exception:
+                pass
+        return path
+    if STATE_FILE.exists():
+        return STATE_FILE
+    try:
+        cands = sorted(STATE_FILE.parent.glob(".qwen4-kaggle-*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        cands = []
+    return cands[0] if cands else STATE_FILE
+
+
+def _load_state_and_path(acc=None):
+    path = _resolve_state_file(acc)
+    if not path.exists():
+        sys.exit(f"No launch state found at {path} — run `python launch.py serve` first.")
+    return json.loads(path.read_text()), path
+
+
+def load_state(acc=None):
+    return _load_state_and_path(acc)[0]
 
 
 def _new_events(events, since_ts):
@@ -480,8 +594,8 @@ def _new_events(events, since_ts):
 
 def cmd_status(args):
     global ACC
-    st = load_state()
-    ACC = args.acc or st.get("acc")
+    st, state_path = _load_state_and_path(getattr(args, "acc", None))
+    ACC = getattr(args, "acc", None) or st.get("acc")
     say(f"Kernel: {st['kernel']}")
     r = kaggle("kernels", "status", st["kernel"])
     say(((r.stdout or "") + (r.stderr or "")).strip())
@@ -493,20 +607,22 @@ def cmd_status(args):
     if fresh:
         st["last_event_ts"] = max(ts for ts, _ in fresh)
         try:
-            STATE_FILE.write_text(json.dumps(st))
+            state_path.write_text(json.dumps(st))
         except Exception:
             pass
     ready_evs = [ev for _, ev in fetched if ev.get("phase") == "ready" and ev.get("endpoint")]
     if ready_evs and not st.get("endpoint"):
         _remember_endpoint(ready_evs[-1]["endpoint"], ready_evs[-1].get("model", ""))
-        st = load_state()
+        st, state_path = _load_state_and_path(ACC)
     if st.get("endpoint"):
         say(f"Endpoint: {st['endpoint']}")
         say(f"API key: {st.get('api_key', '')}")
     elif any(ev.get("phase") == "ready" for _, ev in fetched):
         say(f"API key: {st.get('api_key', '')}")
     if args.follow:
-        watch(st["kernel"], st["topic"], st.get("api_key", ""))
+        watch(st["kernel"], st["topic"], st.get("api_key", ""),
+              log_dir=Path(os.environ.get("QWEN4_LOG_DIR") or "logs"),
+              chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", False) else None))
 
 
 def _read_kaggle_username(path: Path) -> str:
@@ -540,23 +656,29 @@ def cmd_doctor(args):
           + ("" if (file_user or cli_user) else " - see RUNNING.md section 0.1"))
     check("serve kernel file", KERNEL_SRC.exists(), str(KERNEL_SRC))
     check("default config", (HERE / "configs" / "default.yaml").exists(), str(HERE / "configs" / "default.yaml"))
-    if STATE_FILE.exists():
-        st = load_state()
-        check("launch state", True, f"kernel={st.get('kernel')} acc={st.get('acc') or 'main'}")
-        endpoint = st.get("endpoint", "")
-        if endpoint:
-            try:
-                req = urllib.request.Request(endpoint.rstrip("/") + "/models",
-                                             headers={"Authorization": f"Bearer {st.get('api_key', '')}"})
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    models = json.loads(resp.read().decode()).get("data", [])
-                check("endpoint health", resp.status == 200, f"{endpoint} models={len(models)}")
-            except Exception as e:
-                check("endpoint health", False, f"{endpoint} -> {type(e).__name__}: {e}")
-        else:
-            check("endpoint health", False, "no endpoint in state yet (serve not ready, or watcher has not seen READY)")
+    state_path = _resolve_state_file(args.acc)
+    if state_path.exists():
+        try:
+            st = json.loads(state_path.read_text())
+        except Exception as e:
+            check("launch state", False, f"unreadable state at {state_path} ({type(e).__name__})")
+            st = None
+        if st is not None:
+            check("launch state", True, f"kernel={st.get('kernel')} acc={st.get('acc') or 'main'} state={state_path}")
+            endpoint = st.get("endpoint", "")
+            if endpoint:
+                try:
+                    req = urllib.request.Request(endpoint.rstrip("/") + "/models",
+                                                 headers={"Authorization": f"Bearer {st.get('api_key', '')}"})
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        models = json.loads(resp.read().decode()).get("data", [])
+                    check("endpoint health", resp.status == 200, f"{endpoint} models={len(models)}")
+                except Exception as e:
+                    check("endpoint health", False, f"{endpoint} -> {type(e).__name__}: {e}")
+            else:
+                check("endpoint health", False, "no endpoint in state yet (serve not ready, or watcher has not seen READY)")
     else:
-        check("launch state", False, f"no state file at {STATE_FILE} - run `launch.py serve` first")
+        check("launch state", False, f"no state file at {state_path} - run `launch.py serve` first")
     print("DOCTOR", "ALL OK" if not failures else f"FAILURES: {', '.join(failures)}")
     if failures:
         sys.exit(1)
@@ -564,8 +686,8 @@ def cmd_doctor(args):
 
 def cmd_stop(args):
     global ACC
-    st = load_state()
-    ACC = args.acc or st.get("acc")
+    st = load_state(getattr(args, "acc", None))
+    ACC = getattr(args, "acc", None) or st.get("acc")
     say(f"Deleting kernel {st['kernel']} (terminates the GPU session)...")
     log_dir = Path(os.environ.get("QWEN4_LOG_DIR") or "logs")
     if fetch_kernel_log(st["kernel"], log_dir) is None:
@@ -601,14 +723,20 @@ def main():
     s.add_argument("--ubatch", type=int, default=128)
     s.add_argument("--kv", default="f16", choices=["f16", "q8_0", "q4_0"], help="KV cache type")
     s.add_argument("--keepalive-min", type=int, default=480, help="hard auto-shutdown cap after this many minutes of serving")
-    s.add_argument("--idle-stop-min", type=int, default=15,
-                   help="stop the kernel after this many idle minutes with no requests (0 disables; saves GPU quota)")
+    s.add_argument("--idle-stop-min", type=int, default=0,
+                   help="stop the kernel after this many idle minutes with no requests (default 0 = disabled; set e.g. 15 to save quota)")
     s.add_argument("--detach", action="store_true",
                    help="Ctrl-C during serve only detaches the watcher (default: Ctrl-C also stops the kernel)")
     s.add_argument("--keep-on-exit", action="store_true",
                    help="do not auto-delete the kernel when it finishes (default: save its log locally, then delete it)")
     s.add_argument("--log-dir", default=None,
                    help="local log directory for serve transcripts, kernel logs and chatbot logs (default: env QWEN4_LOG_DIR or ./logs)")
+    s.add_argument("--with-chatbot", dest="with_chatbot", action="store_true", default=True,
+                   help="auto-start the local chatbot UI when the endpoint goes live (default on)")
+    s.add_argument("--no-chatbot", dest="with_chatbot", action="store_false",
+                   help="do not auto-start the local chatbot UI")
+    s.add_argument("--chatbot-port", type=int, default=7860,
+                   help="local chatbot UI port (default 7860)")
     s.add_argument("--weights", default="unsloth-iq4xs",
                    help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
                         " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")
@@ -637,10 +765,10 @@ def main():
                    help="extra env var for llama-server (repeatable), e.g. --env GGML_CUDA_DISABLE_GRAPHS=1")
     s.add_argument("--spec-type", default="draft-mtp", choices=["draft-mtp", "draft-dflash"],
                    help="speculative backend (draft-dflash needs --mtp-file dflash gguf and --mtp 7..15; never combine types)")
-    s.add_argument("--cache-kernel", default=None,
+    s.add_argument("--cache-kernel", action="append", default=None,
                    help="user/slug of a completed cache kernel ON THE SAME ACCOUNT whose output "
                         "(GGUF + manifest from cache/fetch_weights.py) mounts under /kaggle/input, "
-                        "so weights load instantly instead of downloading from HF")
+                        "so weights load instantly instead of downloading from HF (repeatable)")
     s.add_argument("--api-key", default=None,
                    help="stable API key to reuse across restarts (default: env QWEN4_API_KEY or generated)")
     s.add_argument("--tunnel-token", default=None,
@@ -657,6 +785,11 @@ def main():
 
     s = sub.add_parser("status", help="show current kernel status + any events since the last status call")
     s.add_argument("--follow", "-f", action="store_true", help="keep watching")
+    s.add_argument("--with-chatbot", dest="with_chatbot", action="store_true", default=False,
+                   help="with --follow, also start the local chatbot UI when the endpoint is live (default off)")
+    s.add_argument("--no-chatbot", dest="with_chatbot", action="store_false",
+                   help="do not start the local chatbot UI")
+    s.add_argument("--chatbot-port", type=int, default=7860, help="local chatbot UI port (default 7860)")
     s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")
     s.set_defaults(fn=cmd_status)
 
