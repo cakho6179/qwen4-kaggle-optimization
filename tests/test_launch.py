@@ -246,6 +246,40 @@ class ChatbotSpawnTests(unittest.TestCase):
         launch._terminate_proc(None)
 
 
+class StableLocalConfigTests(unittest.TestCase):
+    def _patched_here(self, td):
+        old = launch.HERE
+        launch.HERE = Path(td)
+        return old
+
+    def test_stable_api_key_from_project_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = self._patched_here(td)
+            try:
+                self.assertEqual(launch._load_stable_api_key(), "")
+                (Path(td) / "kaggle").mkdir()
+                (Path(td) / "kaggle" / "api-key.txt").write_text("  sk-stable123\n")
+                self.assertEqual(launch._load_stable_api_key(), "sk-stable123")
+            finally:
+                launch.HERE = old
+
+    def test_tunnel_config_from_project_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = self._patched_here(td)
+            try:
+                self.assertEqual(launch._load_tunnel_config(), {})
+                (Path(td) / "kaggle").mkdir()
+                (Path(td) / "kaggle" / "tunnel.json").write_text(
+                    json.dumps({"domain": "qwen4.example.com", "token": "tok"}))
+                cfg = launch._load_tunnel_config()
+                self.assertEqual(cfg["domain"], "qwen4.example.com")
+                self.assertEqual(cfg["token"], "tok")
+                (Path(td) / "kaggle" / "tunnel.json").write_text("not json")
+                self.assertEqual(launch._load_tunnel_config(), {})
+            finally:
+                launch.HERE = old
+
+
 class IdleExpiryTests(unittest.TestCase):
     def test_idle_expired(self):
         spec = importlib.util.spec_from_file_location(

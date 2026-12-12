@@ -101,6 +101,8 @@ so nothing keeps billing quota (`--keep-on-exit` disables the auto-delete;
 
 ### Stable hostname + key (optional, avoids client reconfig per restart)
 
+Flags/env work as before:
+
 ```bash
 # in Cloudflare: create a named tunnel, route your hostname to it, copy its token
 export CLOUDFLARE_TUNNEL_TOKEN=<token>
@@ -108,6 +110,15 @@ export QWEN4_TUNNEL_DOMAIN=qwen4.example.com
 export QWEN4_API_KEY=<choose-a-stable-secret>
 python launch.py serve
 ```
+
+Or pin both **locally in the project** (both files are gitignored and never
+committed — do not put real values in tracked files):
+
+- `kaggle/api-key.txt` — one line, your stable `sk-...` key. The launcher
+  uses it automatically when `--api-key`/`QWEN4_API_KEY` are not set.
+- `kaggle/tunnel.json` — `{"domain": "qwen4.example.com", "token": "..."}`.
+  With it, every serve comes up at the same `https://<domain>/v1` URL
+  (without it, quick-tunnel URLs are random per restart).
 
 Clients then always use `https://qwen4.example.com/v1` with the same key.
 

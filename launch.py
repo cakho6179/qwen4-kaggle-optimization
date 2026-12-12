@@ -226,6 +226,28 @@ def check_auth():
                  f"Error was:\n{(r.stderr or r.stdout).strip()}")
 
 
+def _load_stable_api_key() -> str:
+    """Stable API key from the project-local, gitignored kaggle/api-key.txt
+    (one `sk-...` line). Keeps client configs valid across restarts without
+    passing --api-key every time. Never logs or commits the value."""
+    try:
+        return (HERE / "kaggle" / "api-key.txt").read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _load_tunnel_config() -> dict:
+    """Optional project-local named-tunnel config (gitignored
+    kaggle/tunnel.json: {"domain": "...", "token": "..."}). With it the
+    public URL stays the same across restarts instead of a random
+    trycloudflare.com address. Never logs the token."""
+    try:
+        cfg = json.loads((HERE / "kaggle" / "tunnel.json").read_text(encoding="utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
 def kaggle_username(cli_arg):
     if cli_arg:
         return cli_arg
@@ -468,8 +490,15 @@ def cmd_serve(args):
     user = kaggle_username(args.user)
     slug = args.slug or DEFAULT_SLUG
     topic = "q4k-" + uuid.uuid4().hex[:20]
-    # Stable key via --api-key/QWEN4_API_KEY keeps client configs valid across restarts.
-    api_key = args.api_key or os.environ.get("QWEN4_API_KEY") or ("sk-" + secrets.token_hex(16))
+    # Stable key via --api-key/QWEN4_API_KEY/project-local kaggle/api-key.txt
+    # keeps client configs valid across restarts.
+    tunnel_cfg = _load_tunnel_config()
+    api_key = args.api_key or os.environ.get("QWEN4_API_KEY") or _load_stable_api_key() \
+        or ("sk-" + secrets.token_hex(16))
+    if not args.api_key and not os.environ.get("QWEN4_API_KEY") and _load_stable_api_key():
+        say("Using stable API key from kaggle/api-key.txt (local, gitignored).")
+    if tunnel_cfg.get("domain"):
+        say(f"Using fixed tunnel domain from kaggle/tunnel.json: {tunnel_cfg['domain']}")
     profile = resolve_profile(args.weights, custom_repo=args.weights_repo, custom_main=args.weights_main,
                               custom_ple=args.weights_ple, custom_ple_repo=args.weights_ple_repo,
                               model_name=args.model_name)
@@ -503,8 +532,10 @@ def cmd_serve(args):
         "llama_tag": args.llama_tag,
         "api_key": api_key,
         "ntfy_topic": topic,
-        "tunnel_token": args.tunnel_token or os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", ""),
-        "tunnel_domain": args.tunnel_domain or os.environ.get("QWEN4_TUNNEL_DOMAIN", ""),
+        "tunnel_token": args.tunnel_token or os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
+        or str(tunnel_cfg.get("token", "")),
+        "tunnel_domain": args.tunnel_domain or os.environ.get("QWEN4_TUNNEL_DOMAIN", "")
+        or str(tunnel_cfg.get("domain", "")),
     }
     src = KERNEL_SRC.read_text()
     src, n = re.subn(r"^CFG = None  # __LAUNCHER_CONFIG__.*$",

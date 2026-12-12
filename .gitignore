@@ -17,6 +17,9 @@ venv/
 
 # Generated bundles, outputs, ledgers (regenerable; may contain local paths)
 kaggle/kaggle.json
+kaggle/api-key.txt
+kaggle/tunnel.json
+api-key.txt
 kaggle/kernels_generic/
 kaggle/outputs/
 kaggle_jobs.json
