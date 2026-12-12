@@ -7,6 +7,7 @@
 Requires the Kaggle CLI (`pip install kaggle`, authenticated). Stdlib only.
 """
 import argparse
+import atexit
 import json
 import os
 import re
@@ -132,8 +133,18 @@ def kaggle(*args, capture=True, input_data=None):
     return subprocess.run(cmd, capture_output=capture, text=True, input=input_data)
 
 
+_RUN_LOG_FH = None
+
+
 def say(msg):
-    print(time.strftime("[%H:%M] "), msg, flush=True)
+    line = time.strftime("[%H:%M] ") + msg
+    print(line, flush=True)
+    if _RUN_LOG_FH is not None:
+        try:
+            _RUN_LOG_FH.write(line + "\n")
+            _RUN_LOG_FH.flush()
+        except Exception:
+            pass
 
 
 def stop_kernel(kernel_ref) -> bool:
@@ -143,6 +154,51 @@ def stop_kernel(kernel_ref) -> bool:
     if text:
         say(text)
     return r.returncode == 0
+
+
+def decode_kernel_log(raw: str) -> str:
+    """Decode a `kernels logs` payload (JSON stream list or raw text) to plain text."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    try:
+        entries = json.loads(raw)
+        if isinstance(entries, list):
+            def _t(e):
+                try:
+                    return float(e.get("time", 0))
+                except Exception:
+                    return 0.0
+            return "".join((e.get("data", "") or "") for e in sorted(
+                (e for e in entries if isinstance(e, dict)), key=_t))
+    except Exception:
+        pass
+    return raw
+
+
+def fetch_kernel_log(kernel_ref, log_dir: Path) -> Path | None:
+    """Download a finished/stopped kernel's log into log_dir (raw .log + decoded .txt)."""
+    r = kaggle("kernels", "logs", kernel_ref)
+    raw = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 or raw.strip() in ("", "[]", "null"):
+        return None
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe = kernel_ref.replace("/", "_")
+    (log_dir / f"{stamp}-{safe}.log").write_text(raw, encoding="utf-8", errors="replace")
+    txt_path = log_dir / f"{stamp}-{safe}.txt"
+    txt_path.write_text(decode_kernel_log(raw), encoding="utf-8", errors="replace")
+    say(f"Saved kernel log: {txt_path}")
+    return txt_path
+
+
+def cleanup_kernel(kernel_ref, log_dir: Path, *, delete: bool = True):
+    """Save the kernel log locally first, then optionally delete the kernel."""
+    saved = fetch_kernel_log(kernel_ref, log_dir)
+    if delete:
+        stop_kernel(kernel_ref)
+        say("Kernel deleted (session and slug removed).")
+    return saved
 
 
 def check_auth():
@@ -252,10 +308,19 @@ def _remember_endpoint(endpoint, model):
         pass
 
 
-def watch(kernel, topic, api_key="", stop_on_interrupt=False):
+def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None):
     since = int(time.time()) - 600
     last_status = None
     seen_boot = False
+    cleaned = False
+
+    def _cleanup():
+        nonlocal cleaned
+        if cleanup and not cleaned:
+            cleaned = True
+            say("Saving kernel log locally and deleting the kernel...")
+            cleanup_kernel(kernel, log_dir or Path("logs"), delete=True)
+
     try:
         while True:
             for ts, ev in read_events(topic, since):
@@ -264,7 +329,8 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False):
                 if ev.get("phase") == "ready" and ev.get("endpoint"):
                     _remember_endpoint(ev["endpoint"], ev.get("model", ""))
                 render_event(ev, api_key)
-                if ev.get("phase") in ("failed", "auto-shutdown", "stopped"):
+                if ev.get("phase") in ("failed", "auto-shutdown", "idle-shutdown", "stopped"):
+                    _cleanup()
                     return
             since = max(since, int(time.time()) - 1) if seen_boot else since
             r = kaggle("kernels", "status", kernel)
@@ -278,21 +344,30 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False):
                     say("Kaggle: provisioning the VM (a few minutes)...")
                 elif status in ("ERROR", "CANCELACKNOWLEDGED", "COMPLETE"):
                     say(f"Kernel finished with status {status}.")
+                    _cleanup()
                     return
                 last_status = status
             time.sleep(30)
     except KeyboardInterrupt:
         if stop_on_interrupt:
-            say("Interrupted — stopping the kernel to save GPU quota (use --detach to only detach)...")
-            stop_kernel(kernel)
+            say("Interrupted — saving log and stopping the kernel to save GPU quota (use --detach to only detach)...")
+            cleanup_kernel(kernel, log_dir or Path("logs"), delete=True)
         else:
             say("Detached. The kernel keeps running — `python launch.py status` re-attaches, "
                 "`python launch.py stop` kills it.")
 
 
 def cmd_serve(args):
-    global ACC
+    global ACC, _RUN_LOG_FH
     ACC = args.acc
+    log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        _RUN_LOG_FH = (log_dir / f"serve-{time.strftime('%Y%m%d-%H%M%S')}-{ACC or 'main'}.log").open("a", encoding="utf-8")
+        atexit.register(_RUN_LOG_FH.close)
+        say(f"Run log: {_RUN_LOG_FH.name}")
+    except Exception:
+        _RUN_LOG_FH = None
     check_auth()
     user = kaggle_username(args.user)
     slug = args.slug or DEFAULT_SLUG
@@ -372,7 +447,8 @@ def cmd_serve(args):
         f"{profile['label']} weights).")
     say("Watching progress (Ctrl-C stops the kernel to save quota; "
         "use --detach to only detach. `launch.py status` re-attaches, `... stop` kills it).")
-    watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach)
+    watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach,
+          cleanup=not args.keep_on_exit, log_dir=log_dir)
 
 
 def load_state():
@@ -461,6 +537,7 @@ def cmd_stop(args):
     st = load_state()
     ACC = args.acc or st.get("acc")
     say(f"Deleting kernel {st['kernel']} (terminates the GPU session)...")
+    fetch_kernel_log(st["kernel"], Path(os.environ.get("QWEN4_LOG_DIR") or "logs"))
     if not stop_kernel(st["kernel"]):
         say("done (or already gone)")
 
@@ -485,6 +562,10 @@ def main():
                    help="stop the kernel after this many idle minutes with no requests (0 disables; saves GPU quota)")
     s.add_argument("--detach", action="store_true",
                    help="Ctrl-C during serve only detaches the watcher (default: Ctrl-C also stops the kernel)")
+    s.add_argument("--keep-on-exit", action="store_true",
+                   help="do not auto-delete the kernel when it finishes (default: save its log locally, then delete it)")
+    s.add_argument("--log-dir", default=None,
+                   help="local log directory for serve transcripts, kernel logs and chatbot logs (default: env QWEN4_LOG_DIR or ./logs)")
     s.add_argument("--weights", default="unsloth-iq4xs",
                    help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
                         " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")

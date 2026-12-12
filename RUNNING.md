@@ -71,7 +71,11 @@ python launch.py stop                      # terminate the GPU session when done
 
 Healthy startup prints phase progress (`env -> runtime-ready -> tunnel-url
 -> weights-downloaded -> serving -> ready`) and ends with a READY banner
-containing the endpoint URL and API key. Notes:
+containing the endpoint URL and API key. When the kernel finishes (idle
+timeout, keepalive cap, failure, or Ctrl-C), the launcher first saves the
+full kernel log to `./logs/` on this machine and then **deletes the kernel**
+so nothing keeps billing quota (`--keep-on-exit` disables the auto-delete;
+`--log-dir` / `QWEN4_LOG_DIR` relocates logs). Notes:
 
 - **GPU quota:** each account allows ~30 GPU-hours/week. Two protections:
   Ctrl-C during `serve` now **stops the kernel** (use `--detach` to only
@@ -119,7 +123,9 @@ Or point it anywhere explicitly:
 `python chatbot/server.py --upstream https://<host>/v1 --key sk-... --port 7860`.
 The browser never sees the API key. The model can call local tools
 (calculator, current time, URL fetch) — untick **tools** to disable.
-See `chatbot/README.md` for details and safety notes.
+Every run appends a timestamped JSONL conversation log (prompts, tool
+calls/results, replies, usage) under `./logs/` (`--log-dir` / `QWEN4_LOG_DIR`
+to relocate). See `chatbot/README.md` for details and safety notes.
 
 ## 4. Benchmark route (M0-M4)
 

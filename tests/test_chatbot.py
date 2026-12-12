@@ -1,6 +1,11 @@
 import importlib.util
+import json
+import tempfile
+import threading
 import unittest
+import urllib.request
 from datetime import datetime
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +68,47 @@ class AgenticLoopTests(unittest.TestCase):
         self.assertEqual(events[0]["result"], "42")
         self.assertEqual(events[1]["text"], "42")
         self.assertEqual(events[2]["usage"], {"prompt_tokens": 22, "completion_tokens": 8})
+
+
+class ChatbotLogTests(unittest.TestCase):
+    def test_conversation_is_logged_per_run(self):
+        class FakeUpstream:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"choices": [{"message": {"content": "", "tool_calls": [
+                        {"id": "c1", "function": {"name": "calculator",
+                                                  "arguments": '{"expression": "6*7"}'}}]}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+                return {"choices": [{"message": {"content": "42"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 1}}
+
+        with tempfile.TemporaryDirectory() as td:
+            handler = chatbot.make_handler(FakeUpstream(), True, log_dir=Path(td))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                body = {"messages": [{"role": "user", "content": "what is 6*7?"}], "tools_enabled": True}
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/api/chat",
+                    data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    text = resp.read().decode()
+            finally:
+                server.shutdown()
+                if handler.log_fh is not None:
+                    handler.log_fh.close()
+            self.assertIn('"result": "42"', text)
+            files = list(Path(td).glob("chatbot-*.jsonl"))
+            self.assertEqual(len(files), 1)
+            records = [json.loads(ln) for ln in files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            kinds = [r["type"] for r in records]
+            self.assertEqual(kinds[0], "user")
+            self.assertEqual([r["event"]["type"] for r in records[1:]], ["tool", "delta", "done"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ import argparse
 import ast
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -236,7 +238,23 @@ fetch('/healthz').then(r=>r.json()).then(j=>{document.getElementById('model').te
 """
 
 
-def make_handler(upstream: Upstream, use_tools_default: bool = True):
+def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=None):
+    log_fh = None
+    log_path = None
+    lock = threading.Lock()
+    if log_dir is not None:
+        log_dir = Path(log_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"chatbot-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+        log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
+
+    def _log(record):
+        if log_fh is None:
+            return
+        entry = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), **record}
+        with lock:
+            log_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -272,8 +290,10 @@ def make_handler(upstream: Upstream, use_tools_default: bool = True):
                 self._send(400, json.dumps({"error": "messages must be a non-empty list"}))
                 return
             use_tools = bool(payload.get("tools_enabled", use_tools_default))
+            _log({"type": "user", "messages": messages, "tools_enabled": use_tools})
 
             def emit(event):
+                _log({"type": "event", "event": event})
                 line = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 self.wfile.write(line.encode())
                 self.wfile.flush()
@@ -290,6 +310,8 @@ def make_handler(upstream: Upstream, use_tools_default: bool = True):
             except Exception as e:
                 emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
 
+    Handler.log_path = log_path
+    Handler.log_fh = log_fh
     return Handler
 
 
@@ -312,6 +334,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-tools", action="store_true", help="disable tool calling by default")
+    ap.add_argument("--log-dir", default=None,
+                    help="directory for per-run JSONL conversation logs (default: env QWEN4_LOG_DIR or ./logs)")
     args = ap.parse_args()
 
     upstream_url, key, model = args.upstream, args.key, args.model
@@ -323,8 +347,11 @@ def main():
     if not upstream_url:
         ap.error("no upstream endpoint: pass --upstream https://<tunnel>/v1 or run launch.py serve first (state file)")
     upstream = Upstream(upstream_url, key, model)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(upstream, not args.no_tools))
+    log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
+    handler_cls = make_handler(upstream, not args.no_tools, log_dir=log_dir)
+    server = ThreadingHTTPServer((args.host, args.port), handler_cls)
     print(f"Qwen4 chatbot on http://{args.host}:{args.port}/  upstream={upstream.base} model={upstream.model or '(auto)'}")
+    print(f"Conversation log: {handler_cls.log_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

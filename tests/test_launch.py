@@ -61,6 +61,43 @@ class StopKernelTests(unittest.TestCase):
         self.assertEqual(calls["input_data"], "yes\n")
 
 
+class KernelLogCleanupTests(unittest.TestCase):
+    def test_decode_kernel_log_json_and_raw(self):
+        raw = json.dumps([
+            {"stream_name": "stdout", "time": 2, "data": "world"},
+            {"stream_name": "stdout", "time": 1, "data": "hello "},
+        ])
+        self.assertEqual(launch.decode_kernel_log(raw), "hello world")
+        self.assertEqual(launch.decode_kernel_log("plain text"), "plain text")
+        self.assertEqual(launch.decode_kernel_log(""), "")
+
+    def test_cleanup_fetches_log_before_delete(self):
+        calls = []
+
+        class FakeResult:
+            def __init__(self, rc, out):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = ""
+
+        def fake_kaggle(*args, **kwargs):
+            calls.append(args[1])
+            if args[1] == "logs":
+                return FakeResult(0, json.dumps([{"stream_name": "stdout", "time": 1, "data": "log-body"}]))
+            return FakeResult(0, "deleted")
+
+        old = launch.kaggle
+        launch.kaggle = fake_kaggle
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                saved = launch.cleanup_kernel("someuser/qwen4-t4x2-serve", Path(td), delete=True)
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved.read_text(encoding="utf-8"), "log-body")
+                self.assertEqual(calls, ["logs", "delete"])
+        finally:
+            launch.kaggle = old
+
+
 class IdleExpiryTests(unittest.TestCase):
     def test_idle_expired(self):
         spec = importlib.util.spec_from_file_location(
