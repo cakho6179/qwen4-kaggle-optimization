@@ -393,15 +393,78 @@ def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=Non
             self.end_headers()
             self.wfile.write(data)
 
+        def _proxy(self, method):
+            """OpenAI-compatible /v1 passthrough to the current tunnel upstream.
+
+            This is what makes a fixed hostname (e.g. a DuckDNS name pointed
+            at this machine via router port-forward) stable across restarts:
+            the tunnel URL rotates underneath, clients always call this
+            host. The pinned API key is required at this door and replaced
+            with the upstream key; bodies are streamed, never logged."""
+            if upstream.key and self.headers.get("Authorization") != f"Bearer {upstream.key}":
+                self._send(401, json.dumps({"error": {"message": "invalid api key",
+                                                      "type": "invalid_request_error"}}))
+                return
+            path = self.path.split("?", 1)[0]
+            query = ("?" + self.path.split("?", 1)[1]) if "?" in self.path else ""
+            suffix = path[3:] if path.startswith("/v1") else path
+            base = upstream.base.rstrip("/")
+            target = base + suffix + query if base.endswith("/v1") else base + path + query
+            body = None
+            if method == "POST":
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+            headers = {"Authorization": f"Bearer {upstream.key}" if upstream.key else "",
+                       "Content-Type": self.headers.get("Content-Type", "application/json")}
+            if self.headers.get("Accept"):
+                headers["Accept"] = self.headers["Accept"]
+            req = urllib.request.Request(target, data=body, method=method, headers=headers)
+            try:
+                resp = urllib.request.urlopen(req, timeout=1800)
+            except urllib.error.HTTPError as e:
+                data = e.read()
+                self.send_response(e.code)
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                _log({"type": "proxy", "method": method, "path": path, "status": e.code})
+                return
+            except Exception as e:
+                self._send(502, json.dumps({"error": {"message": f"upstream unreachable: {type(e).__name__}",
+                                                      "type": "upstream_error"}}))
+                return
+            with resp:
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                if resp.headers.get("Content-Length"):
+                    self.send_header("Content-Length", resp.headers["Content-Length"])
+                self.end_headers()
+                _log({"type": "proxy", "method": method, "path": path, "status": resp.status})
+                try:
+                    while True:
+                        chunk = resp.read(8192)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
         def do_GET(self):
             if self.path == "/":
                 self._send(200, INDEX_HTML, "text/html; charset=utf-8")
             elif self.path == "/healthz":
                 self._send(200, json.dumps({"ok": True, "upstream": upstream.base, "model": upstream.model}))
+            elif self.path.split("?", 1)[0].startswith("/v1"):
+                self._proxy("GET")
             else:
                 self._send(404, json.dumps({"error": "not found"}))
 
         def do_POST(self):
+            if self.path.split("?", 1)[0].startswith("/v1"):
+                self._proxy("POST")
+                return
             if self.path != "/api/chat":
                 self._send(404, json.dumps({"error": "not found"}))
                 return
@@ -483,7 +546,9 @@ def main():
     ap.add_argument("--model", default=os.environ.get("QWEN4_MODEL", ""))
     ap.add_argument("--state", default=str(Path.home() / ".qwen4-kaggle.json"),
                     help="launcher state file used when --upstream/--key are omitted")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address (0.0.0.0 exposes the /v1 proxy beyond this machine, "
+                         "e.g. behind a DuckDNS + router port-forward setup)")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-tools", action="store_true", help="disable tool calling by default")
     ap.add_argument("--max-tokens", type=int, default=16384,

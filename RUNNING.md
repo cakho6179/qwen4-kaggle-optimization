@@ -122,6 +122,26 @@ committed — do not put real values in tracked files):
 
 Clients then always use `https://qwen4.example.com/v1` with the same key.
 
+#### Fixed DuckDNS hostname via this machine's chatbot proxy
+
+DuckDNS subdomains cannot be delegated to Cloudflare, so they cannot be
+named-tunnel hostnames — but the chatbot doubles as an OpenAI-compatible
+`/v1` reverse proxy, which makes a DuckDNS name stable across restarts
+(the rotating tunnel URL stays an internal detail):
+
+1. Serve with the chatbot bound externally:
+   `python launch.py serve --chatbot-host 0.0.0.0`
+2. On your router, port-forward TCP `80` (plain HTTP) to this PC's
+   `7860` (or forward `8080 -> 7860` and use `http://<name>.duckdns.org:8080/v1`).
+   DuckDNS keeps `<name>.duckdns.org` pointing at your current public IP.
+3. Clients use `http://<name>.duckdns.org/v1` with `Authorization: Bearer <pinned key>`
+   forever; wrong keys get `401`. The chatbot UI/API on the same port stay
+   local-facing only in the sense that anyone reaching the forwarded port
+   can open the chat UI — forward only if you accept that, ideally on a
+   non-standard port. HTTPS needs a certificate for the DuckDNS name
+   (e.g. Let's Encrypt DNS-01); plain HTTP exposes requests and the key
+   in transit.
+
 ## 2. Serve from a notebook
 
 1. Upload `notebooks/Qwen4_Kaggle_Serve_API.ipynb` to Kaggle.

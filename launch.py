@@ -355,7 +355,7 @@ def _remember_endpoint(endpoint, model):
         pass
 
 
-def _spawn_chatbot(endpoint, api_key, port, log_dir):
+def _spawn_chatbot(endpoint, api_key, port, log_dir, host="127.0.0.1"):
     """Start the local chatbot UI against a live endpoint; returns Popen or None."""
     if not port or not endpoint:
         return None
@@ -367,6 +367,7 @@ def _spawn_chatbot(endpoint, api_key, port, log_dir):
         proc = subprocess.Popen(
             [sys.executable, str(HERE / "chatbot" / "server.py"),
              "--upstream", endpoint, "--key", api_key or "",
+             "--host", host,
              "--port", str(port), "--log-dir", str(log_dir)],
             stdout=out_fh, stderr=subprocess.STDOUT)
     except OSError as e:
@@ -375,7 +376,7 @@ def _spawn_chatbot(endpoint, api_key, port, log_dir):
             "Start it manually later: python chatbot/server.py")
         return None
     out_fh.close()  # child holds its own duplicated handle; parent must not leak it
-    say(f"Chatbot UI: http://127.0.0.1:{port}/ (log: {out_path})")
+    say(f"Chatbot UI: http://{host}:{port}/ (log: {out_path})")
     return proc
 
 
@@ -396,7 +397,7 @@ def _terminate_proc(proc, timeout=5):
         pass
 
 
-def _ensure_chatbot(proc, endpoint, api_key, port, log_dir):
+def _ensure_chatbot(proc, endpoint, api_key, port, log_dir, host="127.0.0.1"):
     """Return a running chatbot process for endpoint, (re)starting if needed."""
     if not port or not endpoint:
         return proc
@@ -406,10 +407,11 @@ def _ensure_chatbot(proc, endpoint, api_key, port, log_dir):
                 return proc
         except Exception:
             pass
-    return _spawn_chatbot(endpoint, api_key, port, log_dir or Path("logs"))
+    return _spawn_chatbot(endpoint, api_key, port, log_dir or Path("logs"), host=host)
 
 
-def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None, chatbot_port=None):
+def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None,
+          chatbot_port=None, chatbot_host="127.0.0.1"):
     since = int(time.time()) - 600
     last_status = None
     seen_boot = False
@@ -434,7 +436,7 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
                 render_event(ev, api_key)
                 if ev.get("phase") in ("tunnel-url", "ready", "heartbeat") and ev.get("endpoint"):
                     chatbot_proc = _ensure_chatbot(chatbot_proc, ev["endpoint"], api_key,
-                                                   chatbot_port, log_dir)
+                                                   chatbot_port, log_dir, host=chatbot_host)
                 if ev.get("phase") in ("failed", "auto-shutdown", "idle-shutdown", "stopped"):
                     _cleanup()
                     return
@@ -497,7 +499,7 @@ def cmd_serve(args):
         or ("sk-" + secrets.token_hex(16))
     if not args.api_key and not os.environ.get("QWEN4_API_KEY") and _load_stable_api_key():
         say("Using stable API key from kaggle/api-key.txt (local, gitignored).")
-    if tunnel_cfg.get("domain"):
+    if tunnel_cfg.get("domain") and tunnel_cfg.get("token"):
         say(f"Using fixed tunnel domain from kaggle/tunnel.json: {tunnel_cfg['domain']}")
     profile = resolve_profile(args.weights, custom_repo=args.weights_repo, custom_main=args.weights_main,
                               custom_ple=args.weights_ple, custom_ple_repo=args.weights_ple_repo,
@@ -573,13 +575,14 @@ def cmd_serve(args):
         f"~15 min after the kernel starts ({args.context}-token context, "
         f"{profile['label']} weights).")
     if getattr(args, "with_chatbot", True):
-        say(f"Local chatbot UI will start at http://127.0.0.1:{args.chatbot_port}/ "
+        say(f"Local chatbot UI will start at http://{args.chatbot_host}:{args.chatbot_port}/ "
             "once the endpoint is live (--no-chatbot to disable).")
     say("Watching progress (Ctrl-C stops the kernel to save quota; "
         "use --detach to only detach. `launch.py status` re-attaches, `... stop` kills it).")
     watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach,
           cleanup=not args.keep_on_exit, log_dir=log_dir,
-          chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", True) else None))
+          chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", True) else None),
+          chatbot_host=getattr(args, "chatbot_host", "127.0.0.1"))
 
 
 def _resolve_state_file(acc=None) -> Path:
@@ -768,6 +771,9 @@ def main():
                    help="do not auto-start the local chatbot UI")
     s.add_argument("--chatbot-port", type=int, default=7860,
                    help="local chatbot UI port (default 7860)")
+    s.add_argument("--chatbot-host", default="127.0.0.1",
+                   help="chatbot UI bind address (default 127.0.0.1; use 0.0.0.0 to also expose "
+                        "the /v1 proxy for a fixed DuckDNS hostname via router port-forward)")
     s.add_argument("--weights", default="unsloth-iq4xs",
                    help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
                         " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")

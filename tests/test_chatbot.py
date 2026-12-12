@@ -5,9 +5,10 @@ import threading
 import time
 import unittest
 import unittest.mock
+import urllib.error
 import urllib.request
 from datetime import datetime
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -249,6 +250,68 @@ class StateDiscoveryTests(unittest.TestCase):
             cfg, path = chatbot.find_state_config(primary)
             self.assertEqual(cfg["api_key"], "sk-main")
             self.assertEqual(path, primary)
+
+
+class _FakeUpstreamHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._reply({"data": [{"id": "m1"}], "auth": self.headers.get("Authorization", "")})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length).decode() or "{}")
+        self._reply({"echo": body, "path": self.path})
+
+
+class ProxyTests(unittest.TestCase):
+    def _start_pair(self):
+        upstream_http = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstreamHandler)
+        threading.Thread(target=upstream_http.serve_forever, daemon=True).start()
+        upstream = chatbot.Upstream(
+            f"http://127.0.0.1:{upstream_http.server_port}/v1", "sk-upstream", model="m1")
+        handler = chatbot.make_handler(upstream, True, log_dir=None)
+        proxy_http = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=proxy_http.serve_forever, daemon=True).start()
+        self.addCleanup(upstream_http.shutdown)
+        self.addCleanup(proxy_http.shutdown)
+        return proxy_http.server_port
+
+    def test_proxy_requires_pinned_key(self):
+        port = self._start_pair()
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(ctx.exception.code, 401)
+
+    def test_proxy_forwards_get_and_post_with_upstream_key(self):
+        port = self._start_pair()
+        headers = {"Authorization": "Bearer sk-upstream"}
+        with urllib.request.urlopen(
+                urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", headers=headers),
+                timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+        self.assertEqual(data["data"][0]["id"], "m1")
+        self.assertEqual(data["auth"], "Bearer sk-upstream")  # key seen by upstream
+
+        body = {"model": "m1", "messages": [{"role": "user", "content": "hi"}]}
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={**headers, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            echoed = json.loads(resp.read().decode())
+        self.assertEqual(echoed["echo"], body)
+        self.assertEqual(echoed["path"], "/v1/chat/completions")
 
 
 class ChatbotLogTests(unittest.TestCase):
