@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.request
 from datetime import datetime
 from http.server import ThreadingHTTPServer
@@ -93,6 +94,58 @@ class LengthContinuationTests(unittest.TestCase):
         # The continuation round must carry the partial answer + continue instruction.
         self.assertIn(chatbot.CONTINUE_PROMPT, seen_histories[1])
 
+    def test_length_continues_unbounded_until_finished(self):
+        calls = {"n": 0}
+
+        class FakeUpstream:
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                calls["n"] += 1
+                finish = "stop" if calls["n"] == 12 else "length"
+                return {"choices": [{"message": {"content": f"[{calls['n']}]"}, "finish_reason": finish}],
+                        "usage": {}}
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "long"}],
+                             emit=events.append)
+        deltas = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertEqual(calls["n"], 12)
+        self.assertTrue(deltas.endswith("[12]"))
+        self.assertEqual(events[-1]["finish_reason"], "stop")
+
+    def test_repeated_empty_length_replies_stop(self):
+        calls = {"n": 0}
+
+        class FakeUpstream:
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                calls["n"] += 1
+                return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+                        "usage": {}}
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "long"}],
+                             emit=events.append)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertIn("truncated", "".join(e.get("text", "") for e in events))
+
+    def test_upstream_error_after_partial_keeps_emitted_text(self):
+        calls = {"n": 0}
+
+        class FakeUpstream:
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {"choices": [{"message": {"content": "partial-code"}, "finish_reason": "length"}],
+                            "usage": {}}
+                raise RuntimeError("context exploded")
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "long"}],
+                             emit=events.append)
+        deltas = "".join(e.get("text", "") for e in events if e["type"] == "delta")
+        self.assertIn("partial-code", deltas)
+        self.assertEqual(events[-1]["type"], "done")  # not error: UI keeps the partial text
+
     def test_length_cap_notes_truncation_instead_of_error(self):
         class FakeUpstream:
             def chat_once(self, messages, use_tools, temperature, max_tokens):
@@ -107,6 +160,69 @@ class LengthContinuationTests(unittest.TestCase):
         self.assertIn("truncated", deltas)
         self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(events[-1]["finish_reason"], "length")
+
+
+class UpstreamStreamTests(unittest.TestCase):
+    def test_chat_stream_assembles_deltas_and_tool_calls(self):
+        def sse(obj):
+            return ("data: " + json.dumps(obj) + "\n\n").encode()
+
+        lines = [
+            sse({"choices": [{"delta": {"content": "Hel"}, "finish_reason": None}]}),
+            sse({"choices": [{"delta": {"content": "lo"}, "finish_reason": None}]}),
+            sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                      "function": {"name": "calculator", "arguments": "{\"expression\": \"6*"}}]},
+                      "finish_reason": None}]}),
+            sse({"choices": [{"delta": {"tool_calls": [{"index": 0,
+                      "function": {"arguments": "7\"}"}}]}, "finish_reason": None}]}),
+            sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                 "usage": {"prompt_tokens": 3, "completion_tokens": 9}}),
+            b"data: [DONE]\n\n",
+        ]
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                return iter(lines)
+
+        upstream = chatbot.Upstream("https://up.example.com/v1", "k", model="m")
+        with unittest.mock.patch.object(chatbot.urllib.request, "urlopen",
+                                        lambda req, timeout=None: FakeResp()):
+            events = list(upstream.chat_stream(
+                [{"role": "user", "content": "x"}], True, 0.7, 16384))
+        deltas = [e["text"] for e in events if e["type"] == "delta"]
+        self.assertEqual(deltas, ["Hel", "lo"])
+        final = events[-1]
+        self.assertEqual(final["type"], "final")
+        self.assertEqual(final["content"], "Hello")
+        self.assertEqual(final["finish_reason"], "tool_calls")
+        self.assertEqual(final["usage"]["completion_tokens"], 9)
+        calls = final["tool_calls"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "calculator")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"expression": "6*7"})
+
+    def test_streaming_loop_continues_on_length(self):
+        rounds = [[("part1", "length")], [("part2", "stop")]]
+
+        class FakeUpstream:
+            def chat_stream(self, messages, use_tools, temperature, max_tokens):
+                for text, finish in rounds.pop(0):
+                    yield {"type": "delta", "text": text}
+                    yield {"type": "final", "content": text, "tool_calls": [],
+                           "finish_reason": finish, "usage": {}}
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "long"}],
+                             emit=events.append)
+        deltas = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertEqual(deltas, "part1part2")
+        self.assertEqual(events[-1]["finish_reason"], "stop")
 
 
 class StateDiscoveryTests(unittest.TestCase):

@@ -132,46 +132,154 @@ class Upstream:
 
     def chat_once(self, messages, use_tools: bool, temperature: float, max_tokens: int) -> dict:
         body = {"model": self.resolve_model(), "messages": messages,
-                "temperature": temperature, "max_tokens": max_tokens}
+                "temperature": temperature}
+        if max_tokens and max_tokens > 0:
+            body["max_tokens"] = max_tokens  # 0/None = no per-round limit (model/context bound)
         if use_tools:
             body["tools"] = TOOLS
             body["tool_choice"] = "auto"
         req = urllib.request.Request(self.base + "/chat/completions",
                                      data=json.dumps(body).encode(), headers=self._headers())
-        with urllib.request.urlopen(req, timeout=600) as resp:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
             return json.loads(resp.read().decode())
+
+    def chat_stream(self, messages, use_tools: bool, temperature: float, max_tokens: int):
+        """Stream one completion; yields {"type": "delta", "text": ...} chunks
+        and a final {"type": "final", "content", "tool_calls", "finish_reason",
+        "usage"} event. Streaming matters beyond liveness: through a tunnel a
+        long non-streamed reply dies with a proxy timeout (HTTP 524)."""
+        body = {"model": self.resolve_model(), "messages": messages,
+                "temperature": temperature, "stream": True,
+                "stream_options": {"include_usage": True}}
+        if max_tokens and max_tokens > 0:
+            body["max_tokens"] = max_tokens
+        if use_tools:
+            body["tools"] = TOOLS
+            body["tool_choice"] = "auto"
+        req = urllib.request.Request(self.base + "/chat/completions",
+                                     data=json.dumps(body).encode(), headers=self._headers())
+        content_parts = []
+        tool_map = {}
+        finish_reason = None
+        usage = {}
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(payload)
+                except Exception:
+                    continue
+                if isinstance(ev.get("usage"), dict) and ev["usage"]:
+                    usage = ev["usage"]
+                for ch in ev.get("choices", []) or []:
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    text = delta.get("content") or ""
+                    if text:
+                        content_parts.append(text)
+                        yield {"type": "delta", "text": text}
+                    for tc in delta.get("tool_calls") or []:
+                        slot = tool_map.setdefault(
+                            tc.get("index", 0),
+                            {"id": "", "type": "function",
+                             "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += fn["arguments"]
+        yield {"type": "final", "content": "".join(content_parts),
+               "tool_calls": [tool_map[k] for k in sorted(tool_map)],
+               "finish_reason": finish_reason, "usage": usage}
 
 
 CONTINUE_PROMPT = ("Continue exactly where you left off, without repeating anything "
                    "and without commentary. Output only the continuation.")
 
 
+def _stream_round(upstream, history, use_tools, temperature, max_tokens):
+    """Yield delta/final events for one model round. Falls back to the
+    non-streaming chat_once for upstreams without chat_stream."""
+    streamer = getattr(upstream, "chat_stream", None)
+    if streamer is not None:
+        yield from streamer(history, use_tools, temperature, max_tokens)
+        return
+    resp = upstream.chat_once(history, use_tools, temperature, max_tokens)
+    choices = resp.get("choices") or []
+    msg = (choices[0].get("message") or {}) if choices else {}
+    yield {"type": "final", "content": msg.get("content") or "",
+           "tool_calls": msg.get("tool_calls") or [],
+           "finish_reason": choices[0].get("finish_reason") if choices else None,
+           "usage": resp.get("usage") or {}}
+
+
 def agentic_loop(upstream: Upstream, messages, *, use_tools=True, temperature=0.7,
-                 max_tokens=4096, max_rounds=5, max_continuations=3, emit):
+                 max_tokens=16384, max_rounds=5, max_continuations=None, emit):
     """Run model/tool rounds; emit(event_dict) streams progress to the client.
 
-    A reply cut off by the output-token limit (finish_reason == "length",
-    common for long code) is automatically continued up to max_continuations
-    times instead of being shown truncated."""
+    Output is not artificially capped: each round may emit up to max_tokens
+    (0 = no per-round limit) and a reply cut off by that limit
+    (finish_reason == "length", common for long code) is automatically
+    continued until the model finishes — bounded only by the model context
+    — unless max_continuations is set explicitly. The only safeguards are
+    stopping after repeated empty continuations or an upstream failure
+    mid-reply, both keeping the text already emitted."""
     history = [{"role": "system", "content": SYSTEM_PROMPT}] + list(messages)
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0}
     tool_rounds = 0
     continuations = 0
-    while tool_rounds <= max_rounds and continuations <= max_continuations:
-        resp = upstream.chat_once(history, use_tools, temperature, max_tokens)
-        usage = resp.get("usage") or {}
-        for k in usage_total:
-            if isinstance(usage.get(k), int):
-                usage_total[k] += usage[k]
-        choices = resp.get("choices") or []
-        if not choices:
+    empty_streak = 0
+    emitted_content = False
+
+    def _finish_truncated(note):
+        emit({"type": "delta", "text": note})
+        emit({"type": "done", "usage": usage_total, "finish_reason": "length"})
+
+    while True:
+        content = ""
+        tool_calls = []
+        finish_reason = None
+        try:
+            for ev in _stream_round(upstream, history, use_tools, temperature, max_tokens):
+                if ev.get("type") == "delta":
+                    text = ev.get("text") or ""
+                    if text:
+                        content += text
+                        emitted_content = True
+                        emit({"type": "delta", "text": text})
+                elif ev.get("type") == "final":
+                    finish_reason = ev.get("finish_reason")
+                    tool_calls = ev.get("tool_calls") or []
+                    usage = ev.get("usage") or {}
+                    for k in usage_total:
+                        if isinstance(usage.get(k), int):
+                            usage_total[k] += usage[k]
+                    if not content and ev.get("content"):
+                        content = ev["content"]
+                        emitted_content = True
+                        emit({"type": "delta", "text": content})
+        except Exception:
+            if not emitted_content:
+                raise
+            _finish_truncated("\n\n…(stopped: model/context limit reached)…")
+            return
+        if finish_reason is None and not content and not tool_calls:
             emit({"type": "error", "message": "upstream returned no choices"})
             return
-        msg = choices[0].get("message") or {}
-        tool_calls = msg.get("tool_calls") or []
-        content = msg.get("content") or ""
         if tool_calls and use_tools:
             tool_rounds += 1
+            if tool_rounds > max_rounds:
+                emit({"type": "error",
+                      "message": f"stopped after {max_rounds} tool rounds without a final answer"})
+                return
             history.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
             for call in tool_calls:
                 fn = call.get("function") or {}
@@ -184,20 +292,18 @@ def agentic_loop(upstream: Upstream, messages, *, use_tools=True, temperature=0.
                 emit({"type": "tool", "name": name, "args": arguments, "result": result[:500]})
                 history.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
             continue
-        if content:
-            emit({"type": "delta", "text": content})
-        finish_reason = choices[0].get("finish_reason")
         if finish_reason == "length":
-            if continuations < max_continuations:
+            empty_streak = empty_streak + 1 if not content else 0
+            capped = max_continuations is not None and continuations >= max_continuations
+            if not capped and empty_streak < 3:
                 continuations += 1
                 history.append({"role": "assistant", "content": content})
                 history.append({"role": "user", "content": CONTINUE_PROMPT})
                 continue
-            emit({"type": "delta",
-                  "text": "\n\n…(truncated: reached the output limit — ask me to continue)…"})
+            _finish_truncated("\n\n…(truncated: output limit reached — ask me to continue)…")
+            return
         emit({"type": "done", "usage": usage_total, "finish_reason": finish_reason})
         return
-    emit({"type": "error", "message": f"stopped after {max_rounds} tool rounds without a final answer"})
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -258,7 +364,7 @@ fetch('/healthz').then(r=>r.json()).then(j=>{document.getElementById('model').te
 """
 
 
-def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=None):
+def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=None, default_max_tokens=16384):
     log_fh = None
     log_path = None
     lock = threading.Lock()
@@ -325,9 +431,13 @@ def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=Non
             try:
                 agentic_loop(upstream, messages, use_tools=use_tools,
                              temperature=float(payload.get("temperature", 0.7)),
-                             max_tokens=int(payload.get("max_tokens", 4096)),
+                             max_tokens=int(payload.get("max_tokens", default_max_tokens) or 0),
                              emit=emit)
             except Exception as e:
+                import traceback
+                tb = traceback.format_exc()
+                _log({"type": "error_traceback", "traceback": tb})
+                print(tb, flush=True)
                 emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
 
     Handler.log_path = log_path
@@ -376,6 +486,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-tools", action="store_true", help="disable tool calling by default")
+    ap.add_argument("--max-tokens", type=int, default=16384,
+                    help="output tokens per model round (default 16384; 0 = no per-round limit, "
+                         "bounded only by model context; cut-off replies auto-continue until finished)")
     ap.add_argument("--log-dir", default=None,
                     help="directory for per-run JSONL conversation logs (default: env QWEN4_LOG_DIR or ./logs)")
     args = ap.parse_args()
@@ -395,7 +508,8 @@ def main():
                  f"(looked in {state_path_used} and per-account state files beside it)")
     upstream = Upstream(upstream_url, key, model)
     log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
-    handler_cls = make_handler(upstream, not args.no_tools, log_dir=log_dir)
+    handler_cls = make_handler(upstream, not args.no_tools, log_dir=log_dir,
+                               default_max_tokens=args.max_tokens)
     server = ThreadingHTTPServer((args.host, args.port), handler_cls)
     print(f"Qwen4 chatbot on http://{args.host}:{args.port}/  upstream={upstream.base} model={upstream.model or '(auto)'}")
     print(f"Conversation log: {handler_cls.log_path}")
