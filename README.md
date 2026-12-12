@@ -79,6 +79,7 @@ Highlights from same-session measurements:
 | layer, UD-IQ4_XS, MTP off, b13146 | 53.5 | 41.4 |
 | **tensor, UD-IQ4_XS, MTP-ext depth2, b13146 (packaged default)** | **56.4** | **48.7** |
 | tensor, UD-IQ3_S, MTP-ext depth2, b13146 | 49.9 | 47.8 |
+| tensor, UD-IQ4_XS, MTP-ext depth2, b13146, **ctx 204800** | 54.9 short prompt; **35.7 at 61K-token depth** (prefill 515 tok/s, sentinel recall OK) | 43.1 short prompt |
 | Self-built sm75 binary, same packaged config | 54.6 | 49.4 |
 | DFlash block15 | 26–35 | 26.2 (rejected) |
 

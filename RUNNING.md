@@ -154,8 +154,10 @@ python scripts/measure_concurrent.py --base-url https://<host>/v1 --key sk-... -
 ```
 
 Reference (packaged default: tensor x b13146 x external MTP depth2,
-UD-IQ4_XS, ctx 32768): ~56 tok/s streaming single-stream measured on
-Kaggle T4x2. Uncensored equivalent: `--weights uncensored`.
+UD-IQ4_XS): ~56 tok/s streaming at ctx 32768 with short prompts; at the
+default ctx 204800 short prompts measure the same (~55 tok/s), while
+decode after a ~61K-token prompt drops to ~36 tok/s (prefill ~515 tok/s,
+long-context recall verified). Uncensored equivalent: `--weights uncensored`.
 
 ## 6. Troubleshooting
 
