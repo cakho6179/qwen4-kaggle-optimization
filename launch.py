@@ -710,7 +710,9 @@ def cmd_serve(args):
         }, indent=1))
         say(f"Pushing kernel {user}/{slug} (needs GPU T4 x2 — verify the accelerator in the "
             "kernel UI after push; the kernel fails loudly if it gets fewer than 2 T4s)...")
-        r = kaggle("kernels", "push", "-p", str(td))
+        # Pin GPU T4 explicitly: without --accelerator a fresh slug may fall
+        # back to the account default (TPU/CPU), which cannot run the CUDA build.
+        r = kaggle("kernels", "push", "-p", str(td), "--accelerator", "NvidiaTeslaT4")
         out = (r.stdout or "") + (r.stderr or "")
         if "successfully pushed" not in out:
             sys.exit(f"Push failed:\n{out.strip()}")
