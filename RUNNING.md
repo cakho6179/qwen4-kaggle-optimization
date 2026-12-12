@@ -16,17 +16,21 @@ Python + the Kaggle CLI. The server auto-stops after `--keepalive-min`
    downloads `kaggle.json` containing `{"username": "...", "key": "..."}`.
    **Treat that file as a password**: never commit it, never paste it into
    chats/issues, never `cat` it into logs.
-4. Place it where the CLI looks:
-   - Windows (PowerShell):
-     ```powershell
-     New-Item -ItemType Directory -Force "$env:USERPROFILE\.kaggle"
-     Move-Item "$env:USERPROFILE\Downloads\kaggle.json" "$env:USERPROFILE\.kaggle\kaggle.json"
-     ```
-   - Linux/macOS:
-     ```bash
-     mkdir -p ~/.kaggle
-     mv ~/Downloads/kaggle.json ~/.kaggle/kaggle.json
-     ```
+4. Place it where the launcher looks — **recommended: inside this project**
+   in the `kaggle/` folder (`kaggle/kaggle.json`, gitignored so it can never
+   be committed). The launcher auto-detects it before the home directory:
+   ```powershell
+   # Windows (PowerShell), from the project root
+   Copy-Item "$env:USERPROFILE\Downloads\kaggle.json" ".\kaggle\kaggle.json"
+   ```
+   ```bash
+   # Linux/macOS, from the project root
+   cp ~/Downloads/kaggle.json ./kaggle/kaggle.json
+   ```
+   Standard home locations also work and remain the fallback:
+   `%USERPROFILE%\.kaggle\kaggle.json` (Windows) or `~/.kaggle/kaggle.json`
+   (Linux/macOS), or anywhere via the `KAGGLE_CONFIG_DIR` environment variable.
+   Resolution order: `KAGGLE_CONFIG_DIR` -> `./kaggle/kaggle.json` -> `~/.kaggle/kaggle.json`.
 5. Verify (prints your username; do not print the key itself):
    ```bash
    python -m kaggle config view
@@ -71,7 +75,11 @@ python launch.py stop                      # terminate the GPU session when done
 
 Healthy startup prints phase progress (`env -> runtime-ready -> tunnel-url
 -> weights-downloaded -> serving -> ready`) and ends with a READY banner
-containing the endpoint URL and API key. When the kernel finishes (idle
+containing the endpoint URL and API key. **No account setup is needed for
+normal use**: without `--acc`, the launcher simply uses your single
+`~/.kaggle/kaggle.json` (section 0.1) via the Kaggle CLI, at the default
+204800-token context (use `--context 32768` only for a quick smoke test).
+When the kernel finishes (idle
 timeout, keepalive cap, failure, or Ctrl-C), the launcher first saves the
 full kernel log to `./logs/` on this machine and then **deletes the kernel**
 so nothing keeps billing quota (`--keep-on-exit` disables the auto-delete;

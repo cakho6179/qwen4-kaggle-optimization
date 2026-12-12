@@ -122,7 +122,20 @@ PHASE_TEXT = {
 }
 
 
+def _resolve_kaggle_json() -> Path:
+    """Credential resolution: $KAGGLE_CONFIG_DIR, else project-local
+    ./kaggle/kaggle.json, else ~/.kaggle/kaggle.json (CLI default)."""
+    env_dir = os.environ.get("KAGGLE_CONFIG_DIR", "")
+    if env_dir:
+        return Path(env_dir) / "kaggle.json"
+    local = HERE / "kaggle" / "kaggle.json"
+    if local.exists():
+        return local
+    return Path.home() / ".kaggle" / "kaggle.json"
+
+
 def kaggle(*args, capture=True, input_data=None):
+    env = None
     if ACC:
         if not KAGGLE_ACC.exists():
             sys.exit("Multi-account helper not found. Set KAGGLE_ACC_SCRIPT to your kaggle_acc.py path, "
@@ -130,7 +143,10 @@ def kaggle(*args, capture=True, input_data=None):
         cmd = [sys.executable, str(KAGGLE_ACC), "run", ACC, *args]
     else:
         cmd = [sys.executable, "-m", "kaggle", *args]
-    return subprocess.run(cmd, capture_output=capture, text=True, input=input_data)
+        kj = _resolve_kaggle_json()
+        if kj.exists():
+            env = {**os.environ, "KAGGLE_CONFIG_DIR": str(kj.parent)}
+    return subprocess.run(cmd, capture_output=capture, text=True, input=input_data, env=env)
 
 
 _RUN_LOG_FH = None
@@ -493,6 +509,14 @@ def cmd_status(args):
         watch(st["kernel"], st["topic"], st.get("api_key", ""))
 
 
+def _read_kaggle_username(path: Path) -> str:
+    """Username from a kaggle.json file (the key itself is never read or printed)."""
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("username", ""))
+    except Exception:
+        return ""
+
+
 def cmd_doctor(args):
     """One-shot environment check: Kaggle auth, kernel file, launch state, endpoint health."""
     global ACC
@@ -504,10 +528,16 @@ def cmd_doctor(args):
         if not ok:
             failures.append(name)
 
+    kj_path = _resolve_kaggle_json()
+    file_user = _read_kaggle_username(kj_path)
     r = kaggle("config", "view")
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"username:\s*(\S+)", out)
-    check("kaggle auth", r.returncode == 0 and bool(m), m.group(1) if m else out.strip()[-120:])
+    cli_user = m.group(1) if m else ""
+    check("kaggle credentials (kaggle.json or CLI login)",
+          bool(file_user or cli_user),
+          f"file={kj_path} user={file_user or '-'}; cli user={cli_user or '-'}"
+          + ("" if (file_user or cli_user) else " - see RUNNING.md section 0.1"))
     check("serve kernel file", KERNEL_SRC.exists(), str(KERNEL_SRC))
     check("default config", (HERE / "configs" / "default.yaml").exists(), str(HERE / "configs" / "default.yaml"))
     if STATE_FILE.exists():

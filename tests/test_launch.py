@@ -98,6 +98,40 @@ class KernelLogCleanupTests(unittest.TestCase):
             launch.kaggle = old
 
 
+class KaggleJsonTests(unittest.TestCase):
+    def test_reads_username_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "kaggle.json"
+            p.write_text(json.dumps({"username": "someuser", "key": "secret-not-printed"}))
+            self.assertEqual(launch._read_kaggle_username(p), "someuser")
+
+    def test_missing_file_returns_empty(self):
+        self.assertEqual(launch._read_kaggle_username(Path("/nonexistent/kaggle.json")), "")
+
+
+class KaggleJsonResolutionTests(unittest.TestCase):
+    def test_project_local_takes_precedence_over_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kaggle").mkdir()
+            (root / "kaggle" / "kaggle.json").write_text("{}")
+            old_here = launch.HERE
+            launch.HERE = root
+            try:
+                with unittest.mock.patch.dict("os.environ", {}, clear=True):
+                    self.assertEqual(launch._resolve_kaggle_json(), root / "kaggle" / "kaggle.json")
+            finally:
+                launch.HERE = old_here
+
+    def test_env_config_dir_wins_over_project_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_dir = Path(td) / "cfg"
+            env_dir.mkdir()
+            (env_dir / "kaggle.json").write_text("{}")
+            with unittest.mock.patch.dict("os.environ", {"KAGGLE_CONFIG_DIR": str(env_dir)}):
+                self.assertEqual(launch._resolve_kaggle_json(), env_dir / "kaggle.json")
+
+
 class IdleExpiryTests(unittest.TestCase):
     def test_idle_expired(self):
         spec = importlib.util.spec_from_file_location(
