@@ -37,6 +37,7 @@ docs/
 
 # Local scratch (one-off diagnostics, state backups)
 temp/
+logs/
 
 # OS / editor noise
 .DS_Store

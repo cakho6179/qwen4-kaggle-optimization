@@ -1,4 +1,0 @@
-{"ts": "2026-12-12T15:29:51+07:00", "type": "user", "messages": [{"role": "user", "content": "What is 123*456? Use the calculator tool and reply with just the number."}], "tools_enabled": true}
-{"ts": "2026-12-12T15:29:56+07:00", "type": "event", "event": {"type": "tool", "name": "calculator", "args": {"expression": "123*456"}, "result": "56088"}}
-{"ts": "2026-12-12T15:29:57+07:00", "type": "event", "event": {"type": "delta", "text": "56088"}}
-{"ts": "2026-12-12T15:29:57+07:00", "type": "event", "event": {"type": "done", "usage": {"prompt_tokens": 821, "completion_tokens": 59}, "finish_reason": "stop"}}
