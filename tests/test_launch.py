@@ -280,6 +280,112 @@ class StableLocalConfigTests(unittest.TestCase):
                 launch.HERE = old
 
 
+class OpenCodeSetupTests(unittest.TestCase):
+    def test_setup_merges_preserves_and_enables_max_thinking(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "opencode.json"
+            original = json.dumps({
+                "$schema": "https://opencode.ai/config.json",
+                "model": "9router/gemini/gemini-3.8-flash",
+                "provider": {"9router": {"npm": "@ai-sdk/openai-compatible",
+                                         "options": {"baseURL": "https://router.example.com/v1",
+                                                     "apiKey": "sk-router"}}},
+                "providers": {"other": {"name": "Other"}},
+            })
+            p.write_text(original)
+            res = launch._setup_opencode(
+                "https://tunnel.example.com/v1", "sk-test", "qwen4-35b-a3b-abliterated",
+                context=204800, config_path=p)
+            cfg = json.loads(p.read_text())
+            # Existing configuration preserved; ours merged alongside.
+            self.assertEqual(cfg["provider"]["9router"]["options"]["baseURL"],
+                             "https://router.example.com/v1")
+            self.assertEqual(cfg["providers"]["other"], {"name": "Other"})
+            entry = cfg["providers"]["qwen4"]
+            self.assertEqual(entry["package"], "@opencode/ai/providers/openai-compatible")
+            self.assertEqual(entry["settings"]["baseURL"], "https://tunnel.example.com/v1")
+            self.assertEqual(entry["settings"]["apiKey"], "sk-test")
+            model_cfg = entry["models"]["qwen4-35b-a3b-abliterated"]
+            self.assertEqual(cfg["model"], "qwen4/qwen4-35b-a3b-abliterated")
+            # Thinking on at max effort: template levels are low/high/xhigh
+            # ("max" is rejected by llama.cpp), so max maps to xhigh.
+            self.assertEqual(model_cfg["body"]["reasoning_effort"], "xhigh")
+            self.assertTrue(model_cfg["body"]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(model_cfg["compatibility"]["reasoningField"], "reasoning_content")
+            self.assertEqual(model_cfg["capabilities"]["reasoning"]["effort"],
+                             ["low", "high", "xhigh"])
+            max_variant = [v for v in model_cfg["variants"] if v.get("id") == "max"]
+            self.assertEqual(len(max_variant), 1)
+            self.assertEqual(max_variant[0]["body"]["reasoning_effort"], "xhigh")
+            self.assertEqual(model_cfg["limit"]["context"], 204800)
+            self.assertIsNotNone(res["backup"])
+            self.assertEqual(res["backup"].read_text(), original)
+
+    def test_setup_updates_endpoint_and_keeps_both_weight_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "opencode.json"
+            launch._setup_opencode("https://old.example.com", "sk-1", "qwen4-35b-a3b",
+                                   config_path=p)  # no /v1 suffix -> normalized
+            cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["providers"]["qwen4"]["settings"]["baseURL"],
+                             "https://old.example.com/v1")
+            launch._setup_opencode("https://new.example.com/v1", "sk-2",
+                                   "qwen4-35b-a3b-abliterated", config_path=p)
+            cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["providers"]["qwen4"]["settings"]["baseURL"],
+                             "https://new.example.com/v1")
+            models = cfg["providers"]["qwen4"]["models"]
+            self.assertIn("qwen4-35b-a3b", models)
+            self.assertIn("qwen4-35b-a3b-abliterated", models)
+
+    def test_setup_handles_jsonc_comments_and_trailing_commas(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "opencode.jsonc"
+            p.write_text('{\n  // my config\n  "model": "x/y",\n}\n')
+            launch._setup_opencode("https://t.example.com/v1", "sk-t", "qwen4-35b-a3b",
+                                   config_path=p)
+            cfg = json.loads(p.read_text())
+            self.assertIn("qwen4", cfg["providers"])
+            backups = list(Path(td).glob("opencode.jsonc.bak-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertIn("// my config", backups[0].read_text())
+
+    def test_config_path_env_override(self):
+        with unittest.mock.patch.dict("os.environ", {"OPENCODE_CONFIG": "/tmp/custom-oc.json"}):
+            self.assertEqual(launch._opencode_config_path(), Path("/tmp/custom-oc.json"))
+
+
+class NgramSpecTypeKernelTests(unittest.TestCase):
+    def _command(self, spec_type, depth, draft_file=None):
+        spec = importlib.util.spec_from_file_location(
+            "qwen4_serve_kernel_ngram", REPO_ROOT / "kernel" / "serve_qwen4.py")
+        kernel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kernel)
+        old = dict(kernel.CFG)
+        kernel.CFG.update({"spec_type": spec_type, "mtp_depth": depth, "api_key": "sk-test"})
+        try:
+            help_text = ("--ple --threads --threads-batch --flash-attn --cache-type-k "
+                         "--cache-type-v --spec-type --spec-draft-n-max --api-key")
+            return kernel.server_command("llama-server", "main.gguf", "ple.gguf",
+                                         help_text, draft_file=draft_file)
+        finally:
+            kernel.CFG.clear()
+            kernel.CFG.update(old)
+
+    def test_ngram_mod_needs_no_draft_file_or_depth(self):
+        cmd = self._command("ngram-mod", 0)
+        self.assertIn("--spec-type", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "ngram-mod")
+        self.assertNotIn("-md", cmd)
+        self.assertNotIn("--spec-draft-n-max", cmd)
+
+    def test_draft_mtp_unchanged(self):
+        cmd = self._command("draft-mtp", 2, draft_file="draft.gguf")
+        self.assertIn("-md", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "2")
+
+
 class IdleExpiryTests(unittest.TestCase):
     def test_idle_expired(self):
         spec = importlib.util.spec_from_file_location(

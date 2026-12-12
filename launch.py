@@ -397,6 +397,137 @@ def _terminate_proc(proc, timeout=5):
         pass
 
 
+def _opencode_config_path() -> Path:
+    """Global OpenCode config to merge into. $OPENCODE_CONFIG wins; otherwise
+    the strict-JSON ~/.config/opencode/opencode.json (created if missing) —
+    an existing opencode.jsonc is left untouched so its comments survive."""
+    envp = os.environ.get("OPENCODE_CONFIG", "").strip()
+    if envp:
+        return Path(envp).expanduser()
+    env_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    cfg_dir = Path(env_dir).expanduser() if env_dir else Path.home() / ".config" / "opencode"
+    return cfg_dir / "opencode.json"
+
+
+def _parse_jsonc(text: str):
+    """Minimal JSONC reader (comments + trailing commas) for configs that
+    explicitly point $OPENCODE_CONFIG at a .jsonc file."""
+    out = []
+    i = 0
+    in_str = False
+    esc = False
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < len(text) and text[i + 1] == "/":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < len(text) and text[i + 1] == "*":
+            i += 2
+            while i + 1 < len(text) and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    stripped = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return json.loads(stripped)
+
+
+def _setup_opencode(endpoint, api_key, model_id, *, context=204800, provider_id="qwen4",
+                    set_default=True, config_path=None):
+    """Merge a V2 OpenAI-compatible provider for this serve into the global
+    OpenCode config, preserving everything else. Backs up the previous file
+    content next to it before writing. Returns dict(path, backup, model_ref)."""
+    path = Path(config_path).expanduser() if config_path else _opencode_config_path()
+    endpoint = (endpoint or "").rstrip("/")
+    if not endpoint.endswith("/v1"):
+        endpoint += "/v1"
+    model_id = model_id or "qwen4-35b-a3b"
+    cfg = {}
+    raw = None
+    backup = None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        try:
+            cfg = _parse_jsonc(raw) if path.suffix.lower() == ".jsonc" else json.loads(raw)
+        except Exception:
+            backup = path.with_name(f"{path.name}.bak-{stamp}")
+            backup.write_text(raw, encoding="utf-8")
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+    cfg.setdefault("$schema", "https://opencode.ai/config.json")
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+        cfg["providers"] = providers
+    entry = providers.get(provider_id)
+    if not isinstance(entry, dict):
+        entry = {}
+    models = entry.get("models")
+    if not isinstance(models, dict):
+        models = {}
+    display = ("Qwen4 35B A3B Abliterated (Kaggle T4x2)" if "abliterated" in model_id
+               else "Qwen4 35B A3B (Kaggle T4x2)")
+    existing_model = models.get(model_id) if isinstance(models.get(model_id), dict) else {}
+    # Thinking is on by default at maximum effort. The Qwen4 template levels
+    # are low/high/xhigh ("max" is rejected with HTTP 400 by llama.cpp), so
+    # the user-facing "max" variant maps to xhigh. Verified live against
+    # /props (reasoning_effort_levels) and /v1/chat/completions.
+    max_thinking_body = {"chat_template_kwargs": {"enable_thinking": True},
+                         "reasoning_effort": "xhigh"}
+    existing_body = existing_model.get("body") if isinstance(existing_model.get("body"), dict) else {}
+    existing_caps = existing_model.get("capabilities") \
+        if isinstance(existing_model.get("capabilities"), dict) else {}
+    existing_variants = [v for v in (existing_model.get("variants") or [])
+                         if isinstance(v, dict) and v.get("id") != "max"]
+    models[model_id] = {
+        **existing_model,
+        "name": display,
+        "limit": {"context": int(context or 204800), "output": 16384},
+        "capabilities": {**existing_caps, "tools": True,
+                         "reasoning": {"supported": True, "toggle": True,
+                                       "effort": ["low", "high", "xhigh"]}},
+        "compatibility": {"reasoningField": "reasoning_content",
+                          "maxTokensField": "max_tokens"},
+        "body": {**existing_body, **max_thinking_body},
+        "variants": [{"id": "max", "body": dict(max_thinking_body)}, *existing_variants],
+    }
+    settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+    settings.update({"baseURL": endpoint, "apiKey": api_key or "", "headerTimeout": 1200000})
+    entry.update({"name": "Qwen4 (Kaggle T4x2)",
+                  "package": "@opencode/ai/providers/openai-compatible",
+                  "settings": settings, "models": models})
+    providers[provider_id] = entry
+    if set_default:
+        cfg["model"] = f"{provider_id}/{model_id}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if raw is not None and backup is None:
+        backup = path.with_name(f"{path.name}.bak-{stamp}")
+        backup.write_text(raw, encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return {"path": path, "backup": backup, "model_ref": f"{provider_id}/{model_id}"}
+
+
 def _ensure_chatbot(proc, endpoint, api_key, port, log_dir, host="127.0.0.1"):
     """Return a running chatbot process for endpoint, (re)starting if needed."""
     if not port or not endpoint:
@@ -411,13 +542,14 @@ def _ensure_chatbot(proc, endpoint, api_key, port, log_dir, host="127.0.0.1"):
 
 
 def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log_dir=None,
-          chatbot_port=None, chatbot_host="127.0.0.1"):
+          chatbot_port=None, chatbot_host="127.0.0.1", opencode_setup=False):
     since = int(time.time()) - 600
     last_status = None
     seen_boot = False
     cleaned = False
     chatbot_proc = None
     detached = False
+    opencode_written = None
 
     def _cleanup():
         nonlocal cleaned
@@ -437,6 +569,20 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
                 if ev.get("phase") in ("tunnel-url", "ready", "heartbeat") and ev.get("endpoint"):
                     chatbot_proc = _ensure_chatbot(chatbot_proc, ev["endpoint"], api_key,
                                                    chatbot_port, log_dir, host=chatbot_host)
+                if opencode_setup and ev.get("phase") == "ready" and ev.get("endpoint"):
+                    oc_key = (ev["endpoint"], ev.get("model", ""))
+                    if oc_key != opencode_written:
+                        try:
+                            res = _setup_opencode(
+                                ev["endpoint"], api_key, ev.get("model") or "qwen4-35b-a3b",
+                                context=int(ev.get("max_model_len") or 204800))
+                            say(f"OpenCode configured: model {res['model_ref']} -> {res['path']}"
+                                + (f" (backup: {res['backup']})" if res["backup"] else "")
+                                + ". Pick it in the model picker (config reloads automatically).")
+                            opencode_written = oc_key
+                        except Exception as e:
+                            say(f"OpenCode auto-setup failed ({type(e).__name__}: {e}); "
+                                "run `python launch.py setup-opencode` manually.")
                 if ev.get("phase") in ("failed", "auto-shutdown", "idle-shutdown", "stopped"):
                     _cleanup()
                     return
@@ -577,12 +723,16 @@ def cmd_serve(args):
     if getattr(args, "with_chatbot", True):
         say(f"Local chatbot UI will start at http://{args.chatbot_host}:{args.chatbot_port}/ "
             "once the endpoint is live (--no-chatbot to disable).")
+    if getattr(args, "opencode_setup", True):
+        say("OpenCode will be auto-configured with this endpoint/model once live "
+            "(--no-opencode to disable).")
     say("Watching progress (Ctrl-C stops the kernel to save quota; "
         "use --detach to only detach. `launch.py status` re-attaches, `... stop` kills it).")
     watch(f"{user}/{slug}", topic, api_key, stop_on_interrupt=not args.detach,
           cleanup=not args.keep_on_exit, log_dir=log_dir,
           chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", True) else None),
-          chatbot_host=getattr(args, "chatbot_host", "127.0.0.1"))
+          chatbot_host=getattr(args, "chatbot_host", "127.0.0.1"),
+          opencode_setup=getattr(args, "opencode_setup", True))
 
 
 def _resolve_state_file(acc=None) -> Path:
@@ -656,7 +806,8 @@ def cmd_status(args):
     if args.follow:
         watch(st["kernel"], st["topic"], st.get("api_key", ""),
               log_dir=Path(os.environ.get("QWEN4_LOG_DIR") or "logs"),
-              chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", False) else None))
+              chatbot_port=(args.chatbot_port if getattr(args, "with_chatbot", False) else None),
+              opencode_setup=getattr(args, "opencode", False))
 
 
 def _read_kaggle_username(path: Path) -> str:
@@ -741,6 +892,25 @@ def cmd_stop(args):
         say("done (or already gone)")
 
 
+def cmd_setup_opencode(args):
+    """Write the current serve's endpoint/key/model into the global OpenCode
+    config (merging, with backup) so new sessions can use it directly."""
+    global ACC
+    st, _state_path = _load_state_and_path(getattr(args, "acc", None))
+    ACC = getattr(args, "acc", None) or st.get("acc")
+    endpoint = st.get("endpoint", "")
+    if not endpoint:
+        sys.exit("No endpoint in state yet — wait for the serve to reach READY, "
+                 "or run `python launch.py status` to refresh it, then retry.")
+    res = _setup_opencode(endpoint, st.get("api_key", ""), st.get("model") or "qwen4-35b-a3b",
+                          context=args.context, provider_id=args.provider,
+                          set_default=not args.no_set_default)
+    say(f"OpenCode configured: model {res['model_ref']} -> {res['path']}"
+        + (f" (backup: {res['backup']})" if res["backup"] else "")
+        + ". OpenCode reloads config automatically; pick the Qwen4 model "
+          "in the model picker (or it is already the default).")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -774,6 +944,10 @@ def main():
     s.add_argument("--chatbot-host", default="127.0.0.1",
                    help="chatbot UI bind address (default 127.0.0.1; use 0.0.0.0 to also expose "
                         "the /v1 proxy for a fixed DuckDNS hostname via router port-forward)")
+    s.add_argument("--opencode", dest="opencode_setup", action="store_true", default=True,
+                   help="auto-configure OpenCode (global config) with this endpoint/model when live (default on)")
+    s.add_argument("--no-opencode", dest="opencode_setup", action="store_false",
+                   help="do not touch the OpenCode config")
     s.add_argument("--weights", default="unsloth-iq4xs",
                    help="weight profile: " + ", ".join(sorted(MODEL_PROFILES)) +
                         " (aliases: unsloth, dymoo, sc117, atomicchat); or use --weights-repo/--weights-main/--weights-ple")
@@ -800,8 +974,11 @@ def main():
     s.add_argument("--nccl", action="store_true", help="pip-vendor libnccl (nvidia-nccl-cu12) so tensor reductions can use NCCL")
     s.add_argument("--env", action="append", default=None, metavar="KEY=VAL",
                    help="extra env var for llama-server (repeatable), e.g. --env GGML_CUDA_DISABLE_GRAPHS=1")
-    s.add_argument("--spec-type", default="draft-mtp", choices=["draft-mtp", "draft-dflash"],
-                   help="speculative backend (draft-dflash needs --mtp-file dflash gguf and --mtp 7..15; never combine types)")
+    s.add_argument("--spec-type", default="draft-mtp",
+                   choices=["draft-mtp", "draft-dflash", "ngram-mod", "ngram-simple"],
+                   help="speculative backend: draft-mtp (external/internal draft model), "
+                        "draft-dflash (needs --mtp-file dflash gguf and --mtp 7..15), or ngram-* "
+                        "(no draft weights; exploits repeated text — good for coding). Never combine types")
     s.add_argument("--cache-kernel", action="append", default=None,
                    help="user/slug of a completed cache kernel ON THE SAME ACCOUNT whose output "
                         "(GGUF + manifest from cache/fetch_weights.py) mounts under /kaggle/input, "
@@ -827,8 +1004,20 @@ def main():
     s.add_argument("--no-chatbot", dest="with_chatbot", action="store_false",
                    help="do not start the local chatbot UI")
     s.add_argument("--chatbot-port", type=int, default=7860, help="local chatbot UI port (default 7860)")
+    s.add_argument("--opencode", action="store_true",
+                   help="with --follow, also (re)write the OpenCode global config when the endpoint is live (default off)")
     s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("setup-opencode",
+                       help="write the current serve's endpoint/key/model into the global OpenCode config")
+    s.add_argument("--acc", default=None, help="multi-account alias (default: from state file)")
+    s.add_argument("--context", type=int, default=204800,
+                   help="context limit to declare for the model (default 204800)")
+    s.add_argument("--provider", default="qwen4", help="OpenCode provider id (default: qwen4)")
+    s.add_argument("--no-set-default", action="store_true",
+                   help="keep the existing default model (only add the provider/model)")
+    s.set_defaults(fn=cmd_setup_opencode)
 
     s = sub.add_parser("stop", help="terminate the GPU session")
     s.add_argument("--acc", default=None, help="override account alias stored in state (default: from state file)")

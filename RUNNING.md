@@ -199,6 +199,47 @@ Every run appends a timestamped JSONL conversation log (prompts, tool
 calls/results, replies, usage) under `./logs/` (`--log-dir` / `QWEN4_LOG_DIR`
 to relocate). See `chatbot/README.md` for details and safety notes.
 
+### Use from OpenCode (auto-setup)
+
+`serve` automatically writes this endpoint into your **global** OpenCode
+config (`~/.config/opencode/opencode.json`, provider id `qwen4`) as soon as
+it goes live — the rotating tunnel URL and key are filled in for you, every
+restart, no manual editing (`--no-opencode` to skip). Existing providers and
+settings are preserved and the previous file is backed up next to it
+(`opencode.json.bak-<timestamp>`). For an already-running serve:
+
+```bash
+python launch.py setup-opencode            # from state, current endpoint/key/model
+python launch.py setup-opencode --acc acc3 # a specific account's serve
+```
+
+OpenCode reloads config automatically (or run `/reload`). The model appears
+as `qwen4/<model-id>` in the model picker and is set as the default
+(`--no-set-default` on the subcommand keeps your previous default). Thinking
+is enabled at maximum effort by default: the Qwen4 chat template accepts
+`low`/`high`/`xhigh` and rejects `max` with HTTP 400 (verified against the
+live server's `/props`), so the `#max` variant maps to `xhigh` and arbitrary
+thinking budget is already the server default. Variants `low`, `high`,
+`xhigh`, `max` and `none` (thinking off) are selectable per run, e.g.
+`opencode run --model qwen4/qwen4-35b-a3b-abliterated#max "..."`.
+
+### Speed experiments worth trying
+
+Packaged defaults (tensor split, external MTP depth 2, flash attention,
+CUDA graphs on) are the measured best so far. Remaining candidates, each a
+one-flag A/B against the default — measure with `scripts/measure_endpoint.py`:
+
+- **KV cache q8_0** (`--kv q8_0`): halves KV bandwidth; decode at 61K depth
+  was 35.7 tok/s on f16 vs 54.9 short-prompt — the deep-context drop is the
+  thing to re-measure.
+- **N-gram speculative decoding** (`--spec-type ngram-mod`, `--mtp 0`):
+  no draft weights to download, exploits repeated text (good for coding
+  sessions); acceptance is workload-dependent.
+- **MTP depth sweep** (`--mtp 1` / `--mtp 3` / `--mtp 4` vs default 2).
+
+Already measured and rejected: CUDA graphs off (−10%), NCCL/P2P on tensor
+mode (slower), DFlash (26–35 tok/s, 34% acceptance).
+
 ## 4. Benchmark route (M0-M4)
 
 Open `notebooks/Qwen4_Kaggle_M0_M4.ipynb`, set GPU T4 x2 + Internet ON, run

@@ -25,7 +25,7 @@ CFG = None  # __LAUNCHER_CONFIG__
 DEFAULT_CFG = {
     "context_size": 204800,     # measured working on Kaggle T4x2 (mainaamos, UD-IQ4_XS)
     "mtp_depth": 2,             # depth 2 measured best on NVIDIA; depth>=2+FA has open crash reports (#33673) - self-test + keepalive guard below
-    "spec_type": "draft-mtp",   # draft-mtp | draft-dflash (use only one; combining crashes at init, llama.cpp#27839)
+    "spec_type": "draft-mtp",   # draft-mtp | draft-dflash | ngram-mod | ngram-simple (only one; combining crashes at init, llama.cpp#27839)
     "cuda_p2p": False,          # GGML_CUDA_P2P=1 (tensor mode on PCIe; may crash on some boards - see upstream docs)
     "nccl": False,              # pip-vendor libnccl (nvidia-nccl-cu12) onto LD_LIBRARY_PATH for tensor reductions
     "env_extra": {},            # extra env vars for llama-server, e.g. {"GGML_CUDA_DISABLE_GRAPHS": "1"} for A/B
@@ -346,14 +346,22 @@ def server_command(binary, main, ple, help_text, draft_file=None, split_override
     if CFG.get("load_mode") and "--load-mode" in help_text:
         cmd += ["--load-mode", CFG["load_mode"]]
     depth = int(CFG.get("mtp_depth") or 0)
-    if depth > 0:
+    spec_type = CFG.get("spec_type") or "draft-mtp"
+    is_ngram = spec_type.startswith("ngram")
+    if depth > 0 or is_ngram:
         if "--spec-type" in help_text and "--spec-draft-n-max" in help_text:
-            if draft_file:
-                cmd += ["-md", str(draft_file)]
-            spec_type = CFG.get("spec_type") or "draft-mtp"
-            if spec_type not in ("draft-mtp", "draft-dflash"):
-                spec_type = "draft-mtp"
-            cmd += ["--spec-type", spec_type, "--spec-draft-n-max", str(depth)]
+            if is_ngram:
+                # n-gram drafting needs no draft weights and uses its own
+                # length presets (--spec-ngram-*-n-max); depth does not apply.
+                if spec_type not in ("ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v"):
+                    spec_type = "ngram-mod"
+                cmd += ["--spec-type", spec_type]
+            else:
+                if draft_file:
+                    cmd += ["-md", str(draft_file)]
+                if spec_type not in ("draft-mtp", "draft-dflash"):
+                    spec_type = "draft-mtp"
+                cmd += ["--spec-type", spec_type, "--spec-draft-n-max", str(depth)]
         else:
             publish("mtp-unsupported", note="this build has no draft-mtp flags; serving without MTP")
     cmd += [str(a) for a in (CFG.get("extra_args") or [])]
@@ -582,7 +590,8 @@ def main():
                 main_gib=round(main_gguf.stat().st_size / 1024**3, 2),
                 ple_gib=round(ple_gguf.stat().st_size / 1024**3, 2))
         draft_file = None
-        if int(CFG.get("mtp_depth") or 0) > 0 and CFG.get("mtp_file"):
+        if int(CFG.get("mtp_depth") or 0) > 0 and CFG.get("mtp_file") \
+                and not str(CFG.get("spec_type") or "").startswith("ngram"):
             try:
                 draft_file = hf_download(CFG.get("mtp_repo") or CFG["weights_repo"], CFG["mtp_file"], root / "models")
                 publish("mtp-file-ready", file=CFG["mtp_file"], gib=round(draft_file.stat().st_size / 1024**3, 2))
