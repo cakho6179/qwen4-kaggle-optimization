@@ -1,6 +1,9 @@
 # Optimization path beyond the packaged serve (separate from the running system)
 
-Status: planning + bottleneck microbench. Nothing here replaces the packaged
+Status: microbench (`opt/microbench_kernel.py`) pushed to an idle bench
+account and waiting for a GPU slot; flag A/B kernel
+(`fork/ab_bench_kernel.py`: base vs MTP2 vs KV-q8_0 vs ngram-mod on prebuilt
+b13146) written and ready to push next slot. Nothing here replaces the packaged
 default (`tensor x UD-IQ4_XS x b13146 x external MTP depth2`, 56.4 tok/s
 streaming measured) until a change beats it on the same bench and is
 promoted deliberately. The live serve (acc1, uncensored) is untouched.
