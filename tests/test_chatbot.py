@@ -71,6 +71,44 @@ class AgenticLoopTests(unittest.TestCase):
         self.assertEqual(events[2]["usage"], {"prompt_tokens": 22, "completion_tokens": 8})
 
 
+class LengthContinuationTests(unittest.TestCase):
+    def test_length_is_auto_continued(self):
+        replies = [("<html>part1", "length"), ("part2", "length"), ("part3</html>", "stop")]
+        seen_histories = []
+
+        class FakeUpstream:
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                seen_histories.append([m.get("content") for m in messages])
+                text, finish = replies.pop(0)
+                return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 5}}
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "write code"}],
+                             emit=events.append)
+        deltas = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertEqual(deltas, "<html>part1part2part3</html>")
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["finish_reason"], "stop")
+        # The continuation round must carry the partial answer + continue instruction.
+        self.assertIn(chatbot.CONTINUE_PROMPT, seen_histories[1])
+
+    def test_length_cap_notes_truncation_instead_of_error(self):
+        class FakeUpstream:
+            def chat_once(self, messages, use_tools, temperature, max_tokens):
+                return {"choices": [{"message": {"content": "chunk"}, "finish_reason": "length"}],
+                        "usage": {}}
+
+        events = []
+        chatbot.agentic_loop(FakeUpstream(), [{"role": "user", "content": "write code"}],
+                             max_continuations=2, emit=events.append)
+        deltas = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("chunkchunkchunk", deltas)  # initial + 2 continuations
+        self.assertIn("truncated", deltas)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["finish_reason"], "length")
+
+
 class StateDiscoveryTests(unittest.TestCase):
     def test_fallback_to_newest_per_account_state(self):
         with tempfile.TemporaryDirectory() as td:

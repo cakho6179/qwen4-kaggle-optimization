@@ -142,12 +142,22 @@ class Upstream:
             return json.loads(resp.read().decode())
 
 
+CONTINUE_PROMPT = ("Continue exactly where you left off, without repeating anything "
+                   "and without commentary. Output only the continuation.")
+
+
 def agentic_loop(upstream: Upstream, messages, *, use_tools=True, temperature=0.7,
-                 max_tokens=1024, max_rounds=5, emit):
-    """Run model/tool rounds; emit(event_dict) streams progress to the client."""
+                 max_tokens=4096, max_rounds=5, max_continuations=3, emit):
+    """Run model/tool rounds; emit(event_dict) streams progress to the client.
+
+    A reply cut off by the output-token limit (finish_reason == "length",
+    common for long code) is automatically continued up to max_continuations
+    times instead of being shown truncated."""
     history = [{"role": "system", "content": SYSTEM_PROMPT}] + list(messages)
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0}
-    for _round in range(max_rounds):
+    tool_rounds = 0
+    continuations = 0
+    while tool_rounds <= max_rounds and continuations <= max_continuations:
         resp = upstream.chat_once(history, use_tools, temperature, max_tokens)
         usage = resp.get("usage") or {}
         for k in usage_total:
@@ -161,6 +171,7 @@ def agentic_loop(upstream: Upstream, messages, *, use_tools=True, temperature=0.
         tool_calls = msg.get("tool_calls") or []
         content = msg.get("content") or ""
         if tool_calls and use_tools:
+            tool_rounds += 1
             history.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
             for call in tool_calls:
                 fn = call.get("function") or {}
@@ -175,7 +186,16 @@ def agentic_loop(upstream: Upstream, messages, *, use_tools=True, temperature=0.
             continue
         if content:
             emit({"type": "delta", "text": content})
-        emit({"type": "done", "usage": usage_total, "finish_reason": choices[0].get("finish_reason")})
+        finish_reason = choices[0].get("finish_reason")
+        if finish_reason == "length":
+            if continuations < max_continuations:
+                continuations += 1
+                history.append({"role": "assistant", "content": content})
+                history.append({"role": "user", "content": CONTINUE_PROMPT})
+                continue
+            emit({"type": "delta",
+                  "text": "\n\n…(truncated: reached the output limit — ask me to continue)…"})
+        emit({"type": "done", "usage": usage_total, "finish_reason": finish_reason})
         return
     emit({"type": "error", "message": f"stopped after {max_rounds} tool rounds without a final answer"})
 
@@ -305,7 +325,7 @@ def make_handler(upstream: Upstream, use_tools_default: bool = True, log_dir=Non
             try:
                 agentic_loop(upstream, messages, use_tools=use_tools,
                              temperature=float(payload.get("temperature", 0.7)),
-                             max_tokens=int(payload.get("max_tokens", 1024)),
+                             max_tokens=int(payload.get("max_tokens", 4096)),
                              emit=emit)
             except Exception as e:
                 emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
