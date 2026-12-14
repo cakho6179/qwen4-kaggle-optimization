@@ -194,7 +194,7 @@ int main() {
         bench_gather(gpu_table, "gather_gpu", false);
         bench_gather(pinned, "gather_cpu", false);
         // NOTE: peer-GPU gather hung the v1 binary (likely illegal peer access
-        // faulting the context); dropped — allreduce below covers peer cost.
+        // faulting the context); dropped - allreduce below covers peer cost.
         (void)peer_table;
     }
 
