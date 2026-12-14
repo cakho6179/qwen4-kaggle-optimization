@@ -11,7 +11,6 @@ Measured (one JSON object per line, prefix RESULT):
   gemv_gbs_aggregate   grouped GEMV read bandwidth, 2 GPUs tensor-sharded rows
   gather_gpu_us        random-row gather latency, GPU-resident table
   gather_cpu_us        same gather from CPU pinned memory (today's PLE path)
-  gather_peer_us       same gather from the peer GPU's table (null if unsupported)
   allreduce_us         2-GPU all-reduce latency for one 2048-float hidden vector
 Shapes are representative (see OPTIMIZATION.md): GEMV 8192x2048 fp32,
 gather rows of 16384 floats. Rates, not absolute model timings.
@@ -75,6 +74,7 @@ __global__ void add_kernel(float* __restrict__ a, const float* __restrict__ b, i
 }
 
 int main() {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int ndev = 0;
     CHECK(cudaGetDeviceCount(&ndev));
     printf("DEVICES %d\n", ndev);
@@ -189,10 +189,13 @@ int main() {
             if (peer) printf(", \"peer\": true");
             printf("}\n");
             cudaEventDestroy(a); cudaEventDestroy(b);
+            return 0;
         };
         bench_gather(gpu_table, "gather_gpu", false);
         bench_gather(pinned, "gather_cpu", false);
-        bench_gather(peer_table, "gather_peer", true);
+        // NOTE: peer-GPU gather hung the v1 binary (likely illegal peer access
+        // faulting the context); dropped — allreduce below covers peer cost.
+        (void)peer_table;
     }
 
     // --- 2-GPU all-reduce latency, one 2048-float hidden vector ---
@@ -258,8 +261,15 @@ def main():
     results["compile_secs"] = round(time.time() - t0, 1)
     results["compile_rc"] = r.returncode
     if r.returncode == 0:
-        r2 = subprocess.run([str(exe)], capture_output=True, text=True, timeout=1200)
-        out = (r2.stdout or "") + (r2.stderr or "")
+        try:
+            r2 = subprocess.run([str(exe)], capture_output=True, text=True, timeout=900)
+            out = (r2.stdout or "") + (r2.stderr or "")
+            results["run_rc"] = r2.returncode
+        except subprocess.TimeoutExpired as e:
+            out = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes)
+                   else (e.stdout or ""))
+            results["run_rc"] = "timeout"
+            results["timeout_partial"] = True
         print(out, flush=True)
         rows = []
         for line in out.splitlines():
@@ -269,7 +279,6 @@ def main():
                 except Exception:
                     pass
         results["rows"] = rows
-        results["run_rc"] = r2.returncode
     (out_dir / "results.json").write_text(json.dumps(results, indent=1))
     print("WROTE", out_dir / "results.json", flush=True)
     return 0
