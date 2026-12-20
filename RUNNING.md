@@ -54,11 +54,11 @@ launcher at your multi-account helper script:
 
 ```bash
 export KAGGLE_ACC_SCRIPT=/path/to/your/kaggle_acc.py   # optional helper, not bundled
+python launch.py serve --acc auto                       # automatic quota/slot failover across pool
 python launch.py serve --acc <alias>                    # e.g. --acc acc3
 ```
 
-Without the helper, `--acc` fails with a clear message and the main account
-(`~/.kaggle/kaggle.json`) is used. Never store account keys inside this repo.
+`launch.py` auto-detects `kaggle_acc.py` from `KAGGLE_ACC_SCRIPT`, `~/.gemini/config/skills/kaggle/scripts/kaggle_acc.py`, or `~/.claude/skills/*/scripts/kaggle_acc.py`. Without the helper, `--acc` fails with a clear message and the main account (`~/.kaggle/kaggle.json`) is used. Never store account keys inside this repo.
 
 ## 1. Serve a public API (terminal — recommended)
 
@@ -89,11 +89,11 @@ so nothing keeps billing quota (`--keep-on-exit` disables the auto-delete;
   Ctrl-C during `serve` **stops the kernel** (use `--detach` to only detach
   the watcher); when the kernel finishes on its own (keepalive cap or
   failure) the launcher automatically saves its log locally and deletes the
-  kernel (`--keep-on-exit` disables the auto-delete). Idle auto-stop is
-  **off by default** — pass `--idle-stop-min 15` to stop after 15 idle
-  minutes. If push fails with
-  "Maximum weekly GPU quota reached", retry with another account alias:
-  `python launch.py serve --acc accN` (multi-account skill setup).
+  kernel (`--keep-on-exit` disables the auto-delete). Idle auto-stop defaults
+  to **30 minutes** (`--idle-stop-min 30`; pass `0` to disable). If push fails with
+  "Maximum weekly GPU quota reached", retry with another account alias or let
+  the launcher fail over automatically: `python launch.py serve --acc auto`
+  (reads `~/.config/qwen4/accounts.toml` or `~/.kaggle_accounts/accounts.json`).
 - **Accelerator check:** after the first push, verify in the kernel UI that
   the accelerator is **GPU T4 x2**. The kernel fails loudly
   (`step=no-t4x2`) if fewer than two T4s are visible.
@@ -159,9 +159,9 @@ provisioning ~1 min, runtime download ~1 min, weights download ~3 min
 Cut the weights leg by mounting that account's cache kernel(s), e.g.:
 
 ```bash
-# acc6 has AtomicChat IQ3_S core cached: weights load instantly, only the PLE sidecar downloads
-python launch.py serve --acc acc6 --weights atomicchat-uncensored-iq3s \
-    --cache-kernel lcdngth/qwen4-cache-atomicchat-iq3s
+# If AtomicChat IQ3_S core is cached on your account: weights mount instantly, only the PLE sidecar downloads
+python launch.py serve --acc <alias> --weights atomicchat-uncensored-iq3s \
+    --cache-kernel <your-username>/qwen4-cache-atomicchat-iq3s
 ```
 
 Known cache mounts per account are inventoried in `cache/plan.json`.

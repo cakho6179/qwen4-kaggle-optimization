@@ -1,187 +1,154 @@
-# Qwen4-35B-A3B on Kaggle T4x2
+# Qwen4-35B-A3B on Kaggle T4×2
 
+[![CI](https://github.com/cakho6179/qwen4-kaggle-optimization/actions/workflows/ci.yml/badge.svg)](https://github.com/cakho6179/qwen4-kaggle-optimization/actions/workflows/ci.yml)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![llama.cpp b13146](https://img.shields.io/badge/llama.cpp-b13146-informational)
 ![Platform Kaggle GPU T4x2](https://img.shields.io/badge/platform-Kaggle%20T4x2-lightgrey)
 
-Run, benchmark, and serve **Qwen4-35B-A3B** (35B MoE, ~3B active + a 20.5B
-PLE n-gram table) on Kaggle's free **2× Tesla T4** — as a reproducible
-M0–M4 benchmark sweep, or as a public OpenAI-compatible API with a local
-chat UI in front of it. Everything runs upstream `llama.cpp`; this repo adds
-measurement, serving, caching and sm75 fork experiments around it.
+Run, benchmark, evaluate, and serve **Qwen4-35B-A3B** (35B MoE, ~3B active + a 20.5B-parameter PLE/Engram n-gram table) at up to **204,800-token context** on Kaggle's free **2× Tesla T4 (32 GB VRAM)**. Built on upstream `llama.cpp` (`b13146`, CUDA 12.8) with a pluggable backend layer, a resilient OpenAI-compatible gateway (circuit breaker + Prometheus `/metrics`), long-context Needle-in-a-Haystack (NIAH) evaluation, reproducible latency benchmarking, weight-caching kernels, and an SSRF-guarded local chat UI.
 
-## Quick start
+> **Engineering highlights:** fixed a silent CPU fallback caused by missing `libcublas.so.12` (`3.5 → 56.4 tok/s`), eliminated cold-request stalls by moving the `163 s` first-shape CUDA JIT warm-up ahead of `ready`, verified a `16%` HBM roofline ceiling on Turing `sm75`, and packaged a zero-dependency control plane with constant-time Bearer auth and strict 3-way profile drift tests. See [Engineering Notes](docs/engineering-notes.md).
 
-### Serve a public API (terminal, ~15 min to a live URL)
+![Qwen4 Kaggle T4x2 Serving Architecture](assets/architecture.svg)
 
-```bash
-pip install kaggle            # + API token from kaggle.com/settings
-python launch.py serve --context 32768    # quick test; add --acc accN to spread across accounts
-python launch.py doctor                   # auth + state + endpoint health in one screen
-python scripts/check_endpoint.py          # smoke-test models + one chat call
-python launch.py stop
-```
+## Quick Start
 
-The launcher pushes a private Kaggle kernel, streams progress via ntfy
-events, prints a READY banner with endpoint + API key, and auto-stops after
-`--keepalive-min` (default 480) so a forgotten session cannot burn quota.
-Optional stability across restarts: `--api-key`/`QWEN4_API_KEY` reuses a key,
-and `--tunnel-token`/`--tunnel-domain` (or `CLOUDFLARE_TUNNEL_TOKEN` +
-`QWEN4_TUNNEL_DOMAIN`) pins a named Cloudflare tunnel hostname instead of a
-random quick-tunnel URL. Treat URL+key like a secret.
-
-### Serve from a notebook
-
-Open `notebooks/Qwen4_Kaggle_Serve_API.ipynb`, set **GPU T4 x2** + **Internet
-ON**, Run All — the last cell is the server.
-
-### Chat UI
+### 1. Install
 
 ```bash
-python chatbot/server.py        # reads endpoint/key from ~/.qwen4-kaggle.json
-# open http://127.0.0.1:7860/
+git clone https://github.com/cakho6179/qwen4-kaggle-optimization.git
+cd qwen4-kaggle-optimization
+pip install -e ".[dev]"
 ```
 
-Direct API access remains the primary path for coding agents; the chatbot
-adds a basic agentic loop (calculator / time / fetch tools executed locally).
+### 2. Serve a public OpenAI-compatible API (Kaggle T4×2)
 
-### Benchmark route
-
-Open `notebooks/Qwen4_Kaggle_M0_M4.ipynb` (M0 audit → M1 runtime → M2 load +
-smoke → M3 sweep → M4 report). Pressing gates: exactly 2×T4 visible, scratch
-filesystem probed (`/tmp`, `/kaggle/tmp`, `/kaggle/temp`, `/kaggle/working`;
-the 20 GB autosaved area is too small), CUDA devices verified (otherwise
-ggml silently falls back to ~3–5 tok/s CPU).
-
-## Recommended configurations
-
-| Use | Weights (`--weights`) | Measured (streaming / predicted) |
-|---|---|---|
-| **Normal (default)** | `unsloth-iq4xs` — UD-IQ4_XS + engram IQ4_NL | **56.4 / 48.7 tok/s** (tensor × b13146 × external MTP depth2) |
-| **Uncensored** | `uncensored` (= `sc117-abliterated-iq4xs`) | same quant tier as default; IQ2_XS sibling measured 49.0 / 43.3 |
-| Golden 8GB tiered | `golden-8gb` (Da7em, 4.852 bpw mixed Q8/Q6/Q5/Q4_K) | 46.7–51.2 stream / 51.3 predicted on T4x2 via llama.cpp after warmup; ~100 tok/s claim is SlenderEngine on RTX 4070-class hardware |
-
-Uncensored/abliterated profiles are third-party derivatives of the same
-Apache-2.0 base weights; their behavior is the operator's responsibility.
-All other profiles (IQ3_S, dymoo SG, AtomicChat AD, custom repo/files) are
-listed in `launch.py --help`.
-
-## Measured results (Kaggle T4x2, 2026-12-11)
-
-Highlights from same-session measurements:
-(streaming 256-token prose / server `predicted_per_second` on code prompt):
-
-| Config | Streaming | Predicted |
-|---|---|---|
-| layer, UD-IQ4_XS, MTP off, b12977 | 49.6 | 40.0 |
-| tensor, UD-IQ4_XS, MTP off, b12977 | 54.6 | 42.3 |
-| layer, UD-IQ4_XS, MTP off, b13146 | 53.5 | 41.4 |
-| **tensor, UD-IQ4_XS, MTP-ext depth2, b13146 (packaged default)** | **56.4** | **48.7** |
-| tensor, UD-IQ3_S, MTP-ext depth2, b13146 | 49.9 | 47.8 |
-| tensor, UD-IQ4_XS, MTP-ext depth2, b13146, **ctx 204800** | 54.9 short prompt; **35.7 at 61K-token depth** (prefill 515 tok/s, sentinel recall OK) | 43.1 short prompt |
-| Self-built sm75 binary, same packaged config | 54.6 | 49.4 |
-| DFlash block15 | 26–35 | 26.2 (rejected) |
-
-Reference on identical hardware: mainaamos measured 50.6 tok/s
-`predicted_per_second` @204800 ctx. The 100 tok/s target was **not** reached
-by configuration alone; the remaining path is the bench-gated sm75 fork
-program in `fork/README.md`.
-
-## How it works
-
-```mermaid
-flowchart LR
-    subgraph Local["Local machine"]
-        CLI["launch.py<br/>serve · status · doctor · stop"]
-        Chat["chatbot/server.py<br/>Web UI + agentic tools"]
-        Client["Coding agents / SDK / curl"]
-    end
-    subgraph Kaggle["Kaggle GPU T4x2"]
-        Kernel["kernel/serve_qwen4.py<br/>env → runtime → tunnel → weights → llama-server"]
-        Cache["CPU cache kernels<br/>weights stay on Kaggle"]
-    end
-    subgraph Net["Internet"]
-        CF["Cloudflare Tunnel<br/>quick or named domain"]
-        NTFY["ntfy.sh<br/>progress events"]
-        HF["Hugging Face<br/>GGUF weights"]
-    end
-    CLI -->|"Kaggle CLI push"| Kernel
-    Cache -.->|"mount /kaggle/input"| Kernel
-    HF -.->|"download once, then cached"| Cache
-    HF -.->|"fallback download"| Kernel
-    Kernel -->|"register tunnel<br/>127.0.0.1:8080"| CF
-    Client -->|"HTTPS + API key"| CF
-    Chat -->|"HTTPS + API key"| CF
-    Kernel -.->|"phase events (no key)"| NTFY
-    NTFY -.->|"status / doctor"| CLI
+```bash
+pip install kaggle               # + API token in ./kaggle/kaggle.json or ~/.kaggle/kaggle.json
+qwen4-kaggle serve               # default: 204800 ctx, unsloth-iq4xs, tensor, MTP-2, idle-stop 30m
+qwen4-kaggle serve --acc auto    # automatic quota/slot failover across configured accounts
+qwen4-kaggle doctor              # auth + state + endpoint health check in one screen
+qwen4-kaggle check               # smoke-test /v1/models + one chat call
+qwen4-kaggle stop                # terminate GPU session & save kernel log locally
 ```
 
-- Runtime: pinned prebuilt llama.cpp CUDA 12.8 (default tag `b13146`), or a
-  self-built sm75 tarball mounted from a cache kernel. The whole cudart
-  `lib*.so.12*` family is placed beside `libggml-cuda.so` — missing it is
-  the proven silent-CPU-fallback bug.
-- Weights: backbone split across both T4s; PLE table on CPU via `-ot`
-  (or on GPU for small quants). Weights can be pre-cached per account by
-  parallel CPU kernels (`cache/fetch_weights.py`, plan in `cache/plan.json`)
-  and mounted via `kernel_sources` — they never leave Kaggle.
-- Multi-account: `--acc accN` routes every Kaggle CLI call through the
-  optional multi-account helper (`KAGGLE_ACC_SCRIPT`) with fake-HOME routing.
+*(Standalone `python launch.py serve ...` remains fully supported. Add `--acc <alias>` for a specific account or `--acc auto` for quota failover with cache-locality preference, `--weights uncensored` for `sc117-abliterated-iq4xs`, or `--idle-stop-min 0` to disable idle shutdown.)*
 
-## Configuration
+### 3. Run the resilient Gateway (`/healthz`, `/metrics`, failover)
 
-| Env / flag | Default | Purpose |
-|---|---|---|
-| `QWEN4_ROOT` | auto-probed scratch | Working root (benchmark notebook) |
-| `QWEN4_LLAMA_TAG` / `--llama-tag` | `b13146` | Pinned llama.cpp prebuilt release |
-| `--weights` | `unsloth-iq4xs` | Weight profile (`uncensored` alias included) |
-| `--split` | `tensor` | `tensor` (auto-fallback to `layer`) or `layer` |
-| `--mtp` / `--mtp-file` | `2` / `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | External MTP draft depth + file |
-| `--parallel` | `1` | Server slots (2 = aggregate-throughput mode) |
-| `--api-key` / `QWEN4_API_KEY` | generated | Stable key across restarts (opt-in) |
-| `--tunnel-token` / `--tunnel-domain` | quick tunnel | Named-tunnel mode with fixed hostname |
-| `QWEN4_MAIN_GGUF` / `QWEN4_PLE_GGUF` | unset | Local GGUF paths (benchmark route) |
+```bash
+# Auto-discover live upstreams from ~/.qwen4-kaggle*.json state files:
+qwen4-kaggle gateway --api-key "$QWEN4_GATEWAY_KEY" --port 8000
 
-## Project layout
-
+# Or specify explicit upstreams:
+qwen4-kaggle gateway \
+  --upstream primary=https://<tunnel-a>.trycloudflare.com/v1 \
+  --upstream backup=https://<tunnel-b>.trycloudflare.com/v1 \
+  --upstream-key "$QWEN4_UPSTREAM_KEY" \
+  --api-key "$QWEN4_GATEWAY_KEY" \
+  --port 8000
 ```
-launch.py                  terminal launcher: serve / status / doctor / stop
-kernel/serve_qwen4.py      self-contained Kaggle serving kernel (CFG injected)
-chatbot/server.py          local chat UI + basic agentic tool loop (stdlib only)
-src/qwen4kaggle/           reusable library: system, runtime, benchmark,
-                           optimization, report, config, api
-notebooks/                 M0-M4 benchmark + serve-api notebooks (generated)
-cache/                     parallel weight-cache kernels + plan
-fork/                      sm75 fork experiments (bench/build kernels, notes)
-scripts/                   notebook generator, endpoint measures, validation
-tools/pack_notebook.py     generates the serve notebook from the kernel
-configs/default.yaml       benchmark/serve defaults (mirrored in code)
-tests/                     PYTHONPATH=src python -m pytest tests -q
-RUNNING.md                 step-by-step run guide (serve, chatbot, benchmark, troubleshooting)
-docs/                      internal spec / inventory / review (local only, gitignored)
+
+Exposes `/v1/*` with automatic failover on connection errors / HTTP `502`/`503`/`504`, per-upstream circuit breakers (`closed` → `open` → `half_open`), constant-time Bearer auth, JSON health at `/healthz`, and Prometheus summaries (`qwen4_ttft_seconds`, `qwen4_tpot_seconds`, `qwen4_requests_total`, `qwen4_tokens_generated_total`) at `/metrics`.
+
+### 4. Benchmark & Long-Context Evaluation
+
+```bash
+# Streaming TTFT / TPOT / ITL (p50/p95/p99) + server predicted timings
+qwen4-kaggle bench --base-url https://<host>/v1 --key "$KEY" --runs 5 --json-out results/default.json
+
+# Concurrent aggregate scaling
+python scripts/measure_concurrent.py --base-url https://<host>/v1 --key "$KEY" --streams 2 --json-out results/concurrent_2.json
+
+# Needle-in-a-Haystack (NIAH) recall + prefill/decode latency gate
+qwen4-kaggle niah --base-url https://<host>/v1 --key "$KEY" --lengths 4096,32768,61440,131072,196608 --depths 0.1,0.5,0.9 --json-out results/niah.json
+
+# Regenerate vector/PNG charts from the versioned benchmark dataset
+python scripts/plot_benchmarks.py --data benchmarks/t4x2_baseline.json --out-dir assets
+
+# Local chat UI (auto-started by `serve` on http://127.0.0.1:7860/)
+python chatbot/server.py
+```
+
+### 5. Notebook Route
+
+Open `notebooks/Qwen4_Kaggle_Serve_API.ipynb` (generated from `kernel/serve_qwen4.py` via `python tools/pack_notebook.py`) or `notebooks/Qwen4_Kaggle_M0_M4.ipynb` (M0–M4 audit/build/sweep/report) with **Accelerator = GPU T4 x2** and **Internet = ON**.
+
+## Measured Results (Kaggle T4×2)
+
+![Throughput and Cold-Start Breakdown](assets/benchmarks_t4x2.png)
+
+Same-session measurements (`2026-12-11`, streaming 256-token prose / server `predicted_per_second` on code prompt):
+
+| Config | Stream tok/s | Predicted tok/s | Notes |
+|---|---:|---:|---|
+| **tensor · UD-IQ4_XS · MTP-ext depth 2 · b13146** | **56.4** | **48.7** | Packaged default |
+| tensor · UD-IQ4_XS · MTP-ext depth 2 · ctx `204800` | 54.9 short / **35.7 @ 61K** | 43.1 short | Prefill 515 tok/s, sentinel recall OK |
+| Self-built `sm75` binary (same packaged config) | 54.6 | 49.4 | Warm-up ~2 s vs ~163 s on prebuilt |
+| tensor · UD-IQ4_XS · MTP off · b12977 | 54.6 | 42.3 | — |
+| layer · UD-IQ4_XS · MTP off · b13146 | 53.5 | 41.4 | — |
+| tensor · UD-IQ3_S · MTP-ext depth 2 · b13146 | 49.9 | 47.8 | — |
+| layer · UD-IQ4_XS · MTP off · b12977 | 49.6 | 40.0 | — |
+| DFlash block 15 · layer · UD-IQ4_XS | 26–35 | 26.2 | Rejected (34% acceptance) |
+| Missing `libcublas.so.12` (fixed bug) | 3.5–5.0 | n/a | Silent CPU fallback |
+
+Prior-art reference on identical hardware: `mainaamos` measured `50.6 tok/s` `predicted_per_second` at `204800` ctx. Measured `sm75` CUDA primitive microbenchmarks (`2026-12-20`, [benchmarks/sm75_microbench.json](benchmarks/sm75_microbench.json)): **2.88 µs** launch overhead, **231.9 GB/s** naive row-sharded fp32 GEMV, **0.379 µs** GPU vs **5.361 µs** CPU-pinned 64 KiB gather (**14.1×** slower), and **16.91 µs** P2P all-reduce (~1.89 ms across 112 reductions). See [Engineering Notes](docs/engineering-notes.md) for the roofline chart (`assets/roofline_t4x2.png`) and rejected hypotheses.
+
+## Compute Backends & Weight Profiles
+
+| Backend | Hardware | Default Context | Default Profile | Entrypoint |
+|---|---|---:|---|---|
+| `kaggle-t4x2` | 2× Tesla T4 (32 GB) | `204800` | `unsloth-iq4xs` | `kernel/serve_qwen4.py` |
+| `colab-t4` | 1× Tesla T4 (16 GB) | `32768` | `sc117-abliterated-iq2xs` | `opt/colab/serve_colab.py` |
+| `local-llama` | Host-managed | `32768` | `unsloth-iq4xs` | `llama-server` |
+
+Run `qwen4-kaggle backends` to inspect registered backends and non-secret account pool metadata (`~/.config/qwen4/accounts.toml` or `~/.kaggle_accounts/accounts.json`).
+
+## Project Layout
+
+```text
+src/qwen4kaggle/
+  cli.py             console entrypoint (qwen4-kaggle)
+  backends.py        ComputeBackend adapters + cache-aware account selector
+  gateway.py         OpenAI-compatible proxy, circuit breaker, failover, /healthz, /metrics
+  telemetry.py       thread-safe latency histograms (p50/p95/p99), Prometheus, JSONL
+  profiles.py        canonical GGUF weight profiles (3-way parity tested)
+  benchmark.py       SSE streaming harness & nvidia-smi/RSS ResourceMonitor
+  runtime.py         prebuilt CUDA 12.8 download, cudart placement, capability gates
+  system.py          hardware audit & scratch-disk prober
+  config.py          default YAML loader & sweep normalizer
+  optimization.py    pinned-memory transfer & LRU/LFU cache simulations
+  report.py          CSV/JSON/Markdown report & plot writer
+launch.py            standalone terminal launcher (serve/status/doctor/stop/setup-opencode)
+kernel/serve_qwen4.py  self-contained Kaggle serving kernel (pure ASCII)
+chatbot/server.py    local web chat UI + agentic tools (SSRF-guarded, stdlib only)
+cache/fetch_weights.py  chunked (<=8 GiB) HF-to-Kaggle weight caching kernel
+opt/                 sm75 microbench (v3 P2P-safe) & Colab single-T4 prep
+fork/                llama.cpp b13146 A/B bench & sm75 AOT build kernels
+scripts/             measure_endpoint, measure_concurrent, eval_niah, plot_benchmarks, validate
+benchmarks/          structured measured dataset JSONs (t4x2_baseline.json)
+tools/pack_notebook.py  generates notebooks/Qwen4_Kaggle_Serve_API.ipynb from kernel/
+assets/              vector architecture diagram + Okabe-Ito benchmark & roofline figures
+docs/                public architecture & engineering notes (internal inventory gitignored)
 ```
 
 ## Documentation
 
-- [Running guide](RUNNING.md) — prerequisites, serve/chatbot/benchmark steps, troubleshooting
-- [Fork plan](fork/README.md) — sm75 milestones with bench gates
-- [Chatbot](chatbot/README.md) — UI, tools, safety notes
-
-The full technical specification, resource inventory and internal review are
-kept locally under `docs/` (gitignored, not published).
+- [Architecture](docs/architecture.md) — control/data plane, readiness ordering, security boundaries
+- [Engineering Notes](docs/engineering-notes.md) — root-cause write-ups, roofline analysis, rejected experiments
+- [Running Guide](RUNNING.md) — step-by-step Kaggle setup, stable tunnels, OpenCode, troubleshooting
+- [Fork Plan](fork/README.md) — `sm75` bench-gated milestones
+- [Chatbot Guide](chatbot/README.md) — local UI, tools, SSRF safety notes
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Limitations
 
-- Inference is upstream `llama.cpp`; no custom PLE cache or kernel is claimed
-  as integrated. Synthetic cache simulations and microbenchmarks are labelled
-  as such and never presented as model throughput.
-- MTP depth ≥2 + FlashAttention has an open CUDA crash report
-  (llama.cpp #33673); depth is swept and failures are recorded, not hidden.
-- No BF16 quality claim: quant quality figures cited from prior art
-  (lifeidle matrix) are labelled by source and not re-measured here.
-- Single-stream decode on sm75 is latency-bound; further gains require the
-  fork kernel program above, each step gated on measured A/B.
+- Inference runs upstream `llama.cpp`; no custom fused CUDA kernel is claimed as merged. Synthetic PLE cache simulations and microbenchmarks are labelled as such and never reported as model TPS.
+- MTP depth ≥2 + FlashAttention has an open CUDA crash report (`llama.cpp #33673`); failures are recorded, not hidden.
+- Single-stream decode on Turing `sm75` is launch/PLE/sync-bound (~16% of raw HBM roofline at `UD-IQ4_XS`).
+- Cold-start breakdown in Panel B is a single observed run (`n = 1`, `2026-12-16`); treat as indicative, not a multi-run confidence interval.
 
 ## License
 
-Code: MIT (see `LICENSE`). Model weights remain under their upstream licenses.
+Code: [MIT](LICENSE). Model weights remain under their respective upstream licenses.
