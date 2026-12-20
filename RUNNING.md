@@ -287,17 +287,16 @@ The repo is public at https://github.com/cakho6179/qwen4-kaggle-optimization
 Release checklist:
 
 1. Run the full test suite and validator:
-   `PYTHONPATH=src python -m pytest tests -q` and `python scripts/validate_project.py`.
+   `pytest -q` and `python scripts/validate_project.py`.
 2. Scan tracked files for secrets before committing (API keys, tokens,
    absolute local paths). `.gitignore` already excludes `kaggle.json`,
    `access_token*`, `~/.qwen4-kaggle.json` state, ledgers, bundles and
    weights/artifacts — verify with `git status` before every commit.
 3. Regenerate notebooks after kernel/code changes:
-   `python scripts/build_notebook.py && python tools/pack_notebook.py`, then
-   refresh `SHA256SUMS.txt` for both notebooks.
+   `python scripts/build_notebook.py && python tools/pack_notebook.py`.
 4. Commit with a concise message, push `main`, and tag releases:
    ```bash
-   git tag -a v0.2.0 -m "v0.2.0: measured serving defaults + chatbot + fork bench"
+   git tag -a v0.3.0 -m "v0.3.0: open-source control plane, benchmark suite, and sm75 microbench data"
    git push origin main --tags
    ```
 
