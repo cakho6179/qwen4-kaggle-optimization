@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "measured_date": "2026-12-20",
+  "benchmark_script": "opt/microbench_kernel.py",
+  "version": "v3-p2p-safe",
+  "hardware": "2x NVIDIA Tesla T4 (15360 MiB each), driver 580.178.04",
+  "nvcc": "/usr/local/cuda/bin/nvcc",
+  "nvcc_version": "CUDA compilation tools, release 13.0, V13.0.88",
+  "compile_secs": 4.4,
+  "compile_rc": 0,
+  "run_rc": 0,
+  "notes": "Synthetic sm75 CUDA kernel microbenchmarks measuring hardware primitives (not end-to-end model TPS). GEMV shape: 8192x2048 fp32 row-sharded across 2 GPUs; gather rows: 16384 floats (64 KiB) random index from 64 MiB subset; all-reduce: 2048-float vector.",
+  "rows": [
+    {
+      "bench": "p2p",
+      "can_access_0_1": 1,
+      "can_access_1_0": 1,
+      "enabled": true
+    },
+    {
+      "bench": "launch",
+      "launch_overhead_us": 2.88
+    },
+    {
+      "bench": "gemv",
+      "gemv_gbs_aggregate": 231.9,
+      "gemv_ms_per_iter": 0.289,
+      "checksum_y": 41.662
+    },
+    {
+      "bench": "gather_gpu",
+      "gather_gpu_us": 0.379
+    },
+    {
+      "bench": "gather_cpu",
+      "gather_cpu_us": 5.361
+    },
+    {
+      "bench": "allreduce",
+      "mode": "p2p",
+      "allreduce_us": 16.907,
+      "allreduce_x112_us": 1893.6
+    }
+  ]
+}

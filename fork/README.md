@@ -36,7 +36,7 @@ AllReduce`, ggml-cuda.cu) and reductions go through the host.
 
 ## Milestones (each gated on measured A/B, ASCII-only code)
 
-M1. Source build vs prebuilt (DONE 2026-12-11, fork/bench_kernel.py on acc6):
+M1. Source build vs prebuilt (DONE 2026-12-11, fork/bench_kernel.py on Kaggle T4x2):
     built b13146 sm75-only + NCCL (GGML_CUDA_NO_VMM=ON fallback: apt toolkit
     lacks the CUDA::cuda_driver stub target; built binary also needs a
     <=12.8 runtime - apt CUDA 13.0 fails with "driver version insufficient"
@@ -56,7 +56,7 @@ M1. Source build vs prebuilt (DONE 2026-12-11, fork/bench_kernel.py on acc6):
     the tarball (libcudart.so.12) or the serve VM fails to load them; pip
     cu12 toolkit assembly is preferred when PyPI DNS cooperates.
 
-M2. CUDA-graph / fusion A/B on prebuilt (first datapoint running on acc4):
+M2. CUDA-graph / fusion A/B on prebuilt (first datapoint pending):
     same packaged config with GGML_CUDA_DISABLE_GRAPHS=1. Result decides
     whether persistent-graph work is worth anything on sm75.
 
@@ -75,8 +75,8 @@ M4. MoE GEMV sm75 tuning (mmvq variants for IQ2/IQ4 expert types): only
 ## How to run the M1 bench
 
     S="${KAGGLE_ACC_SCRIPT:-<path-to-your-multi-account-helper>}"
-    python $S wrap fork/bench_kernel.py acc8 qwen4-forkbench --gpu -- --out {working}
-    python $S push kaggle/kernels_generic/qwen4-forkbench-acc8 --acc acc8 --gpu
+    python $S wrap fork/bench_kernel.py <alias> qwen4-forkbench --gpu -- --out {working}
+    python $S push kaggle/kernels_generic/qwen4-forkbench-<alias> --acc <alias> --gpu
     # results: kernel output results.json (weights stay in /tmp, never relayed local)
 
 Output discipline: bench kernels write only results.json to /kaggle/working;

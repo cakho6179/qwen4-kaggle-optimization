@@ -1,4 +1,3 @@
-import json
 import random
 import unittest
 from collections import Counter, OrderedDict
@@ -62,7 +61,8 @@ class ScratchPathTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             a, b = Path(td) / "a", Path(td) / "b"
-            a.mkdir(); b.mkdir()
+            a.mkdir()
+            b.mkdir()
             probes = probe_scratch_paths([a, b])
             self.assertEqual(len(probes), 2)
             self.assertTrue(all(p["free_gib"] and p["free_gib"] > 0 for p in probes))

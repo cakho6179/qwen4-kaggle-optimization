@@ -12,9 +12,7 @@ folder touches the running Kaggle serve.
   plain venv install works for `colab version`/`--help` (v0.8.1); interactive
   auth/end-to-end session use on Windows is **untested** — verify with
   `colab sessions` before relying on it. The supported route on Windows is
-  WSL2 Ubuntu (this machine's Ubuntu-24.04 WSL registration currently has a
-  missing VHDX at `D:\wsl\Ubuntu-24.04\ext4.vhdx`; reinstall with
-  `wsl --unregister Ubuntu-24.04` + `wsl --install -d Ubuntu-24.04` if wanted).
+  WSL2 Ubuntu (e.g., `wsl --install -d Ubuntu-24.04`).
 - Related official project: [Colab MCP Server](https://github.com/googlecolab/colab-mcp)
   for in-notebook agent-assisted work (alternative to CLI for interactive use).
 

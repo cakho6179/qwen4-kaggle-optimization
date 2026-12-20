@@ -1,14 +1,47 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "qwen4-kaggle-optimization"
-version = "0.2.0"
-description = "Qwen4-35B-A3B Kaggle T4x2 inference optimization, benchmark and public-API serving toolkit"
-license = {text = "MIT"}
+version = "0.3.0"
+description = "Qwen4-35B-A3B Kaggle T4x2 inference optimization, benchmarking, NIAH eval, and resilient OpenAI-compatible serving toolkit"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["requests>=2.31", "psutil>=5.9", "pandas>=2.0", "matplotlib>=3.7", "huggingface_hub>=0.27", "PyYAML>=6"]
+dependencies = [
+    "requests>=2.31",
+    "psutil>=5.9",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "huggingface_hub>=0.27",
+    "PyYAML>=6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+qwen4-kaggle = "qwen4kaggle.cli:main"
+
+[project.urls]
+Repository = "https://github.com/cakho6179/qwen4-kaggle-optimization"
+Issues = "https://github.com/cakho6179/qwen4-kaggle-optimization/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["fork/llama.cpp", "logs", "temp", "kaggle/kernels_generic"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

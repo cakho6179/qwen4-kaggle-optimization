@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "hardware": "Kaggle GPU T4x2 (2x Tesla T4 16GB, sm75, 4 vCPU, ~29 GB RAM)",
+  "llama_tag": "b13146",
+  "measured_date": "2026-12-11",
+  "source_notes": "Throughput values recorded from project README and docs/engineering-notes.md same-session runs (streaming 256-token prose / server predicted_per_second on code prompt). Cold-start breakdown is a single observed run (n=1, 2026-12-16). DFlash streaming value represents the midpoint of the measured 26-35 tok/s range.",
+  "throughput_configs": [
+    {
+      "label": "tensor · UD-IQ4_XS · MTP-2\nb13146 (default)",
+      "split_mode": "tensor",
+      "quant": "UD-IQ4_XS",
+      "mtp": "MTP-ext depth 2",
+      "llama_tag": "b13146",
+      "stream_tps": 56.4,
+      "stream_range": null,
+      "predicted_tps": 48.7,
+      "is_default": true,
+      "rejected": false
+    },
+    {
+      "label": "tensor · UD-IQ4_XS · MTP-2\nsm75 self-built",
+      "split_mode": "tensor",
+      "quant": "UD-IQ4_XS",
+      "mtp": "MTP-ext depth 2",
+      "llama_tag": "b13146-sm75",
+      "stream_tps": 54.6,
+      "stream_range": null,
+      "predicted_tps": 49.4,
+      "is_default": false,
+      "rejected": false
+    },
+    {
+      "label": "tensor · UD-IQ4_XS · MTP off\nb12977",
+      "split_mode": "tensor",
+      "quant": "UD-IQ4_XS",
+      "mtp": "off",
+      "llama_tag": "b12977",
+      "stream_tps": 54.6,
+      "stream_range": null,
+      "predicted_tps": 42.3,
+      "is_default": false,
+      "rejected": false
+    },
+    {
+      "label": "layer · UD-IQ4_XS · MTP off\nb13146",
+      "split_mode": "layer",
+      "quant": "UD-IQ4_XS",
+      "mtp": "off",
+      "llama_tag": "b13146",
+      "stream_tps": 53.5,
+      "stream_range": null,
+      "predicted_tps": 41.4,
+      "is_default": false,
+      "rejected": false
+    },
+    {
+      "label": "tensor · UD-IQ3_S · MTP-2\nb13146",
+      "split_mode": "tensor",
+      "quant": "UD-IQ3_S",
+      "mtp": "MTP-ext depth 2",
+      "llama_tag": "b13146",
+      "stream_tps": 49.9,
+      "stream_range": null,
+      "predicted_tps": 47.8,
+      "is_default": false,
+      "rejected": false
+    },
+    {
+      "label": "layer · UD-IQ4_XS · MTP off\nb12977",
+      "split_mode": "layer",
+      "quant": "UD-IQ4_XS",
+      "mtp": "off",
+      "llama_tag": "b12977",
+      "stream_tps": 49.6,
+      "stream_range": null,
+      "predicted_tps": 40.0,
+      "is_default": false,
+      "rejected": false
+    },
+    {
+      "label": "DFlash block15 · layer\n(rejected)",
+      "split_mode": "layer",
+      "quant": "UD-IQ4_XS",
+      "mtp": "DFlash block15",
+      "llama_tag": "b12977",
+      "stream_tps": 30.5,
+      "stream_range": [26.0, 35.0],
+      "predicted_tps": 26.2,
+      "is_default": false,
+      "rejected": true
+    }
+  ],
+  "cold_start_run": {
+    "date": "2026-12-16",
+    "n": 1,
+    "notes": "Single observed UD-IQ4_XS cold run on prebuilt b13146 (~9-10 min wall clock; n=1).",
+    "stages": [
+      {
+        "label": "Weights HF\ndownload",
+        "duration_min": 3.0,
+        "color_key": "sky",
+        "hatch": "///"
+      },
+      {
+        "label": "Model load\n(2×T4 + CPU PLE)",
+        "duration_min": 4.0,
+        "color_key": "blue",
+        "hatch": ""
+      },
+      {
+        "label": "Warm-up JIT\n(self-test, 163 s)",
+        "duration_min": 2.7167,
+        "color_key": "vermillion",
+        "hatch": ".."
+      }
+    ]
+  },
+  "roofline": {
+    "hbm_gbs_total": 640.0,
+    "active_params_b": 3.0,
+    "points": [
+      {
+        "quant": "UD-IQ4_XS",
+        "bpw_note": "~4.8 bpw",
+        "active_gb": 1.8,
+        "ceiling_tps": 356.0,
+        "measured_stream_tps": 56.4
+      },
+      {
+        "quant": "UD-IQ3_S",
+        "bpw_note": "~3.9 bpw",
+        "active_gb": 1.46,
+        "ceiling_tps": 438.0,
+        "measured_stream_tps": 49.9
+      },
+      {
+        "quant": "UD-IQ2_XS",
+        "bpw_note": "~2.7 bpw, PLE GPU",
+        "active_gb": 1.01,
+        "ceiling_tps": 632.0,
+        "measured_stream_tps": 48.9
+      }
+    ]
+  }
+}

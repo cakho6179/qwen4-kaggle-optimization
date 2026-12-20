@@ -39,7 +39,6 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     name = Path(args.file).name
-    target = out / name
     t0 = time.time()
 
     # Download into /tmp scratch first: splitting a >18 GiB file in-place in

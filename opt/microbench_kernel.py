@@ -18,7 +18,6 @@ gather rows of 16384 floats. Rates, not absolute model timings.
 import argparse
 import glob
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -80,9 +79,23 @@ int main() {
     printf("DEVICES %d\n", ndev);
     if (ndev < 2) { printf("RESULT {\"error\": \"need 2 GPUs\"}\n"); return 2; }
     CHECK(cudaSetDevice(0));
-    CHECK(cudaDeviceEnablePeerAccess(1, 0));
-    CHECK(cudaSetDevice(1));
-    CHECK(cudaDeviceEnablePeerAccess(0, 0));
+    int can01 = 0, can10 = 0;
+    CHECK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CHECK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    bool p2p_ok = false;
+    if (can01 && can10) {
+        cudaError_t e01 = cudaDeviceEnablePeerAccess(1, 0);
+        if (e01 == cudaSuccess || e01 == cudaErrorPeerAccessAlreadyEnabled) {
+            CHECK(cudaSetDevice(1));
+            cudaError_t e10 = cudaDeviceEnablePeerAccess(0, 0);
+            if (e10 == cudaSuccess || e10 == cudaErrorPeerAccessAlreadyEnabled) {
+                p2p_ok = true;
+            }
+        }
+        cudaGetLastError();
+    }
+    printf("RESULT {\"bench\": \"p2p\", \"can_access_0_1\": %d, \"can_access_1_0\": %d, \"enabled\": %s}\n",
+           can01, can10, p2p_ok ? "true" : "false");
 
     std::mt19937 rng(1234);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -201,23 +214,29 @@ int main() {
     // --- 2-GPU all-reduce latency, one 2048-float hidden vector ---
     {
         const int N = 2048, ITERS = 200;
-        float *a0 = nullptr, *a1 = nullptr, *tmp = nullptr;
+        float *a0 = nullptr, *a1 = nullptr, *tmp = nullptr, *host_stage = nullptr;
         CHECK(cudaSetDevice(0));
         CHECK(cudaMalloc(&a0, N * sizeof(float)));
         CHECK(cudaMalloc(&tmp, N * sizeof(float)));
+        CHECK(cudaHostAlloc(&host_stage, N * sizeof(float), cudaHostAllocDefault));
         CHECK(cudaSetDevice(1));
         CHECK(cudaMalloc(&a1, N * sizeof(float)));
         CHECK(cudaSetDevice(0));
         cudaEvent_t e0, e1; CHECK(cudaEventCreate(&e0)); CHECK(cudaEventCreate(&e1));
         CHECK(cudaEventRecord(e0));
         for (int it = 0; it < ITERS; ++it) {
-            CHECK(cudaMemcpyAsync(tmp, a1, N * sizeof(float), cudaMemcpyDeviceToDevice));
+            if (p2p_ok) {
+                CHECK(cudaMemcpyAsync(tmp, a1, N * sizeof(float), cudaMemcpyDeviceToDevice));
+            } else {
+                CHECK(cudaMemcpyAsync(host_stage, a1, N * sizeof(float), cudaMemcpyDeviceToHost));
+                CHECK(cudaMemcpyAsync(tmp, host_stage, N * sizeof(float), cudaMemcpyHostToDevice));
+            }
             add_kernel<<<(N + 255) / 256, 256>>>(a0, tmp, N);
         }
         CHECK(cudaEventRecord(e1)); CHECK(cudaEventSynchronize(e1));
         float ms = 0; CHECK(cudaEventElapsedTime(&ms, e0, e1));
-        printf("RESULT {\"bench\": \"allreduce\", \"allreduce_us\": %.3f, \"allreduce_x112_us\": %.1f}\n",
-               ms * 1000.0 / ITERS, ms * 1000.0 / ITERS * 112);
+        printf("RESULT {\"bench\": \"allreduce\", \"mode\": \"%s\", \"allreduce_us\": %.3f, \"allreduce_x112_us\": %.1f}\n",
+               p2p_ok ? "p2p" : "host_staged", ms * 1000.0 / ITERS, ms * 1000.0 / ITERS * 112);
     }
     printf("DONE\n");
     return 0;
@@ -245,12 +264,23 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     nvcc = find_nvcc()
-    results = {"nvcc": nvcc}
+    results = {"nvcc": nvcc, "version": "v3-p2p-safe"}
+    try:
+        smi = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version",
+                              "--format=csv,noheader"], capture_output=True, text=True, timeout=30)
+        results["nvidia_smi"] = (smi.stdout or smi.stderr).strip()
+    except Exception as exc:
+        results["nvidia_smi_error"] = str(exc)
     if not nvcc:
         results["error"] = "nvcc not found"
         (out_dir / "results.json").write_text(json.dumps(results, indent=1))
         print(json.dumps(results))
         return 2
+    try:
+        ver = subprocess.run([nvcc, "--version"], capture_output=True, text=True, timeout=30)
+        results["nvcc_version"] = (ver.stdout or ver.stderr).strip()[:400]
+    except Exception as exc:
+        results["nvcc_version_error"] = str(exc)
     src = WORK / "microbench.cu"
     exe = WORK / "microbench"
     src.write_text(CU_SOURCE)
