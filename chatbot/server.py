@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ipaddress
 import json
 import os
+import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,6 +88,70 @@ def eval_calculator(expression: str) -> str:
     return str(result)
 
 
+ALLOW_PRIVATE_FETCH = False
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    """True only for globally routable unicast IP addresses (SSRF guard)."""
+    addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_fetch_url(url: str, *, allow_private: bool | None = None) -> tuple[bool, str]:
+    """Validate an http(s) URL before fetching to block SSRF to internal networks."""
+    if allow_private is None:
+        allow_private = ALLOW_PRIVATE_FETCH
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False, "only http:// and https:// URLs are allowed"
+    if not parsed.hostname:
+        return False, "URL is missing a hostname"
+    if parsed.username or parsed.password:
+        return False, "URLs with embedded credentials are not allowed"
+    if allow_private:
+        return True, ""
+    host = parsed.hostname.strip("[]")
+    try:
+        # Handle literal IPs directly (including integer/hex forms rejected below).
+        ipaddress.ip_address(host)
+        if not _is_public_ip(host):
+            return False, f"blocked non-public IP address ({host})"
+        return True, ""
+    except ValueError:
+        pass
+    if host.lower() in ("localhost", "metadata.google.internal"):
+        return False, f"blocked internal hostname ({host})"
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80),
+                                   type=socket.SOCK_STREAM)
+    except OSError as e:
+        return False, f"cannot resolve host {host!r} ({type(e).__name__}: {e})"
+    if not infos:
+        return False, f"host {host!r} resolved to no addresses"
+    for info in infos:
+        ip_str = info[4][0]
+        if not _is_public_ip(ip_str):
+            return False, f"blocked non-public destination IP ({ip_str}) for {host}"
+    return True, ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, reason = validate_fetch_url(newurl)
+        if not ok:
+            raise urllib.error.URLError(f"redirect blocked: {reason}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def run_tool(name: str, arguments: dict) -> str:
     """Execute one local tool call; always returns text (errors as text)."""
     arguments = arguments or {}
@@ -94,11 +161,13 @@ def run_tool(name: str, arguments: dict) -> str:
         return datetime.now().astimezone().isoformat(timespec="seconds")
     if name == "fetch_url":
         url = str(arguments.get("url", "")).strip()
-        if not url.startswith(("http://", "https://")):
-            return "error: only http:// and https:// URLs are allowed"
+        ok, reason = validate_fetch_url(url)
+        if not ok:
+            return f"error: {reason}"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "qwen4-chatbot/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            opener = urllib.request.build_opener(_SafeRedirectHandler())
+            with opener.open(req, timeout=15) as resp:
                 raw = resp.read(200_000)
             return raw.decode("utf-8", errors="replace")[:8000]
         except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -551,6 +620,8 @@ def main():
                          "e.g. behind a DuckDNS + router port-forward setup)")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-tools", action="store_true", help="disable tool calling by default")
+    ap.add_argument("--allow-private-fetch", action="store_true",
+                    help="allow fetch_url tool to reach localhost/private LAN IPs (unsafe if exposed)")
     ap.add_argument("--max-tokens", type=int, default=16384,
                     help="output tokens per model round (default 16384; 0 = no per-round limit, "
                          "bounded only by model context; cut-off replies auto-continue until finished)")
@@ -571,6 +642,8 @@ def main():
                  "state with `python launch.py status`, or pass "
                  "--upstream https://<tunnel>/v1 --key sk-... "
                  f"(looked in {state_path_used} and per-account state files beside it)")
+    global ALLOW_PRIVATE_FETCH
+    ALLOW_PRIVATE_FETCH = bool(args.allow_private_fetch)
     upstream = Upstream(upstream_url, key, model)
     log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
     handler_cls = make_handler(upstream, not args.no_tools, log_dir=log_dir,

@@ -49,6 +49,46 @@ class ToolDispatchTests(unittest.TestCase):
         self.assertIn("unknown tool", chatbot.run_tool("nope", {}))
 
 
+class FetchUrlSsrfTests(unittest.TestCase):
+    def test_blocks_private_loopback_metadata_and_creds(self):
+        for bad in (
+            "http://127.0.0.1:8080/health",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/secret",
+            "http://192.168.1.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "https://user:pass@example.com/",
+            "file:///etc/passwd",
+        ):
+            ok, reason = chatbot.validate_fetch_url(bad, allow_private=False)
+            self.assertFalse(ok, f"should block {bad}")
+            self.assertTrue(reason)
+            self.assertTrue(chatbot.run_tool("fetch_url", {"url": bad}).startswith("error:"))
+
+    def test_blocks_hostname_resolving_to_private_ip(self):
+        fake_info = [(0, 0, 0, "", ("10.20.30.40", 80))]
+        with unittest.mock.patch.object(chatbot.socket, "getaddrinfo", return_value=fake_info):
+            ok, reason = chatbot.validate_fetch_url("https://rebind.example.com/", allow_private=False)
+        self.assertFalse(ok)
+        self.assertIn("10.20.30.40", reason)
+
+    def test_allows_public_ip_and_opt_in_override(self):
+        fake_pub = [(0, 0, 0, "", ("93.184.216.34", 443))]
+        with unittest.mock.patch.object(chatbot.socket, "getaddrinfo", return_value=fake_pub):
+            ok, _ = chatbot.validate_fetch_url("https://example.com/", allow_private=False)
+        self.assertTrue(ok)
+        ok_priv, _ = chatbot.validate_fetch_url("http://127.0.0.1:8080/v1/models", allow_private=True)
+        self.assertTrue(ok_priv)
+
+    def test_redirect_handler_blocks_redirect_to_metadata(self):
+        handler = chatbot._SafeRedirectHandler()
+        req = urllib.request.Request("https://example.com/")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/")
+
+
 class AgenticLoopTests(unittest.TestCase):
     def test_tool_round_then_final_answer(self):
         calls = {"n": 0}

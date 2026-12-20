@@ -397,5 +397,149 @@ class IdleExpiryTests(unittest.TestCase):
         self.assertFalse(kernel._idle_expired(1000.0, 1000.0 + 9999, 0))
 
 
+class UxConsistencyTests(unittest.TestCase):
+    def test_ready_banner_matches_ctrl_c_mode(self):
+        import io
+        from contextlib import redirect_stdout
+
+        ev = {"phase": "ready", "endpoint": "https://x.example.com/v1", "model": "m",
+              "max_model_len": 204800, "keepalive_min": 480, "self_test_ok": True, "self_test_secs": 12}
+        buf_stop = io.StringIO()
+        with redirect_stdout(buf_stop):
+            launch.render_event(ev, "sk-test", stop_on_interrupt=True)
+        self.assertIn("stops the kernel", buf_stop.getvalue())
+        self.assertIn("warm-up  : ok (12s)", buf_stop.getvalue())
+
+        buf_detach = io.StringIO()
+        with redirect_stdout(buf_detach):
+            launch.render_event(ev, "sk-test", stop_on_interrupt=False)
+        self.assertIn("detaches only", buf_detach.getvalue())
+
+    def test_find_kaggle_acc_prefers_env(self):
+        with unittest.mock.patch.dict("os.environ", {"KAGGLE_ACC_SCRIPT": "/custom/kaggle_acc.py"}):
+            self.assertEqual(launch._find_kaggle_acc(), Path("/custom/kaggle_acc.py"))
+
+    def test_watch_waits_for_ready_before_spawning_chatbot(self):
+        batches = [
+            [(1, {"phase": "tunnel-url", "endpoint": "https://x.example.com/v1"})],
+            [(2, {"phase": "ready", "endpoint": "https://x.example.com/v1", "model": "m",
+                  "max_model_len": 204800}),
+             (3, {"phase": "auto-shutdown"})],
+        ]
+        spawned = []
+        with unittest.mock.patch.object(launch, "read_events", side_effect=batches), \
+             unittest.mock.patch.object(launch, "kaggle", return_value=unittest.mock.MagicMock(stdout="", stderr="")), \
+             unittest.mock.patch.object(launch, "_remember_endpoint"), \
+             unittest.mock.patch.object(launch, "_ensure_chatbot", side_effect=lambda *a, **kw: spawned.append(a[1]) or None), \
+             unittest.mock.patch.object(launch.time, "sleep"):
+            launch.watch("u/k", "topic", "sk-test", chatbot_port=7860, cleanup=False)
+        self.assertEqual(spawned, ["https://x.example.com/v1"])  # once on ready, NOT on tunnel-url
+
+
+class AutoFailoverTests(unittest.TestCase):
+    def test_resolve_auto_accounts_dedupes_and_prefers_cache(self):
+        from qwen4kaggle.backends import AccountEntry
+
+        entries = [
+            AccountEntry("main", "same_user"),
+            AccountEntry("dup", "same_user"),
+            AccountEntry("skip", "u_skip", skip_auto=True),
+            AccountEntry("cold", "u_cold"),
+            AccountEntry("warm", "u_warm", cached_profiles=("unsloth-iq4xs",)),
+        ]
+        with unittest.mock.patch("qwen4kaggle.backends.load_accounts_config", return_value=entries):
+            ordered = launch._resolve_auto_accounts(preferred_profile="unsloth-iq4xs")
+        self.assertEqual(ordered, ["warm", "cold", "main"])
+
+    def test_cmd_serve_auto_fails_over_on_quota_error(self):
+        import types
+
+        pushed_accs = []
+
+        def fake_kaggle(*args, **kwargs):
+            if args[:2] == ("kernels", "list"):
+                return unittest.mock.MagicMock(returncode=0, stdout="ok", stderr="")
+            if args[:2] == ("config", "view"):
+                user = "u_first" if launch.ACC == "acc1" else "u_second"
+                return unittest.mock.MagicMock(returncode=0, stdout=f"username: {user}\n", stderr="")
+            if args[:2] == ("kernels", "push"):
+                pushed_accs.append(launch.ACC)
+                if launch.ACC == "acc1":
+                    return unittest.mock.MagicMock(
+                        returncode=1,
+                        stdout="",
+                        stderr="Kernel push error: Maximum weekly GPU quota of 30.00 hours reached.",
+                    )
+                return unittest.mock.MagicMock(
+                    returncode=0,
+                    stdout="Kernel version 1 successfully pushed.",
+                    stderr="",
+                )
+            return unittest.mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            old_state = launch.STATE_FILE
+            old_acc = launch.ACC
+            launch.STATE_FILE = Path(td) / ".qwen4-kaggle.json"
+            args = types.SimpleNamespace(
+                acc="auto",
+                user=None,
+                slug="qwen4-test",
+                context=204800,
+                mtp=2,
+                spec_type="draft-mtp",
+                p2p=False,
+                nccl=False,
+                env=None,
+                mtp_file="MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                mtp_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                batch=512,
+                ubatch=128,
+                kv="f16",
+                split="tensor",
+                parallel=1,
+                threads=4,
+                ple_on_gpu=False,
+                extra_args="",
+                keepalive_min=60,
+                idle_stop_min=30,
+                weights="unsloth-iq4xs",
+                weights_repo=None,
+                weights_main=None,
+                weights_ple=None,
+                weights_ple_repo=None,
+                model_name=None,
+                llama_tag="b13146",
+                api_key="sk-test",
+                tunnel_token="",
+                tunnel_domain="",
+                cache_kernel=None,
+                log_dir=td,
+                detach=False,
+                keep_on_exit=False,
+                with_chatbot=False,
+                chatbot_port=7860,
+                chatbot_host="127.0.0.1",
+                opencode_setup=False,
+            )
+            try:
+                with unittest.mock.patch.object(launch, "_resolve_auto_accounts", return_value=["acc1", "acc2"]), \
+                     unittest.mock.patch.object(launch, "kaggle", side_effect=fake_kaggle), \
+                     unittest.mock.patch.object(launch, "watch") as mock_watch:
+                    launch.cmd_serve(args)
+                self.assertEqual(pushed_accs, ["acc1", "acc2"])
+                mock_watch.assert_called_once()
+                self.assertEqual(mock_watch.call_args[0][0], "u_second/qwen4-test")
+                saved = json.loads((Path(td) / ".qwen4-kaggle-acc2.json").read_text())
+                self.assertEqual(saved["kernel"], "u_second/qwen4-test")
+                self.assertEqual(saved["acc"], "acc2")
+            finally:
+                if launch._RUN_LOG_FH is not None:
+                    launch._RUN_LOG_FH.close()
+                    launch._RUN_LOG_FH = None
+                launch.STATE_FILE = old_state
+                launch.ACC = old_acc
+
+
 if __name__ == "__main__":
     unittest.main()

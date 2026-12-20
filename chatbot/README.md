@@ -29,9 +29,11 @@ opencode point straight at the tunnel); this UI is for interactive chat.
 The loop runs model -> tool -> model for up to 5 rounds. Untick
 **tools** in the UI (or pass `--no-tools`) to disable.
 
-Security note: `fetch_url` runs wherever this server runs and can reach
-that machine's network (including LAN addresses). It is intended for
-personal localhost use; do not expose this server publicly with tools on.
+Security note: `fetch_url` includes a built-in SSRF guard by default — it
+allows only `http`/`https`, rejects embedded credentials, resolves DNS prior
+to connecting, blocks loopback, RFC1918 private, link-local, cloud metadata
+(`169.254.169.254`), and IPv4-mapped IPv6 addresses, and re-validates HTTP
+redirects. Pass `--allow-private-fetch` only on a trusted localhost machine.
 The server binds `127.0.0.1` by default.
 
 ## Config (env equivalents)

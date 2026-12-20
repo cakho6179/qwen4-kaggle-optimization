@@ -44,15 +44,34 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(resolved["model_name"], "my-model")
 
     def test_kernel_knows_every_profile_repo_and_speed_knobs(self):
-        kernel = (REPO_ROOT / "kernel" / "serve_qwen4.py").read_text(encoding="utf-8")
-        for p in self.launch.MODEL_PROFILES.values():
-            self.assertIn(p["repo"], kernel)
+        kernel_path = REPO_ROOT / "kernel" / "serve_qwen4.py"
+        kernel_text = kernel_path.read_text(encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("qwen4_serve_kernel_profiles", kernel_path)
+        kernel_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kernel_mod)
+
+        # Strict drift check: every profile key and all 5 fields must match identically.
+        self.assertEqual(set(kernel_mod.MODEL_PROFILES.keys()), set(self.launch.MODEL_PROFILES.keys()))
+        for key, prof in self.launch.MODEL_PROFILES.items():
+            expected = (prof["repo"], prof["main"], prof["ple_repo"], prof["ple"], prof["model_name"])
+            self.assertEqual(kernel_mod.MODEL_PROFILES[key], expected, f"profile drift for {key!r}")
+
+        # Verify default serve config in qwen4kaggle.config mirrors launch.py's default profile.
+        from qwen4kaggle.config import load_config
+        default_prof = self.launch.resolve_profile("unsloth-iq4xs")
+        serve_cfg = load_config()["serve"]
+        self.assertEqual(serve_cfg["weights_repo"], default_prof["repo"])
+        self.assertEqual(serve_cfg["weights_main"], default_prof["main"])
+        self.assertEqual(serve_cfg["weights_ple_repo"], default_prof["ple_repo"])
+        self.assertEqual(serve_cfg["weights_ple"], default_prof["ple"])
+        self.assertEqual(serve_cfg["context_size"], kernel_mod.DEFAULT_CFG["context_size"])
+
         # Speed knobs: split-mode selectable, extra args escape hatch, JIT cache persisted.
-        self.assertIn("split_mode", kernel)
-        self.assertIn("extra_args", kernel)
-        self.assertIn("CUDA_CACHE_PATH", kernel)
-        self.assertIn("draft-dflash", kernel)
-        self.assertIn('"--fit", "off"', kernel)
+        self.assertIn("split_mode", kernel_text)
+        self.assertIn("extra_args", kernel_text)
+        self.assertIn("CUDA_CACHE_PATH", kernel_text)
+        self.assertIn("draft-dflash", kernel_text)
+        self.assertIn('"--fit", "off"', kernel_text)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@ def _find_kaggle_acc() -> Path:
     envp = os.environ.get("KAGGLE_ACC_SCRIPT", "")
     if envp:
         return Path(envp)
+    gemini_helper = Path.home() / ".gemini" / "config" / "skills" / "kaggle" / "scripts" / "kaggle_acc.py"
+    if gemini_helper.exists():
+        return gemini_helper
     skills_dir = Path.home() / ".claude" / "skills"
     hits = sorted(skills_dir.glob("*/scripts/kaggle_acc.py")) if skills_dir.exists() else []
     return hits[0] if hits else Path("")
@@ -114,6 +117,8 @@ PHASE_TEXT = {
     "weights-download": "Downloading GGUF weights from Hugging Face (~5-10 min)...",
     "weights-downloaded": "Weights downloaded.",
     "server-launch": "Starting llama-server — loading weights onto both T4s (PLE table stays on CPU)...",
+    "warming-up": "Server is healthy — running warm-up / first-shape CUDA JIT (~2-3 min on prebuilt)...",
+    "self-test-failed": "Warm-up self-test failed; server may still accept requests.",
     "serving": "Server is HEALTHY.",
     "mtp-unsupported": "This build has no draft-mtp flags — serving without MTP.",
     "auto-shutdown": "Keepalive window ended — kernel shut down cleanly.",
@@ -279,7 +284,7 @@ def read_events(topic, since):
     return events
 
 
-def render_event(ev, api_key=""):
+def render_event(ev, api_key="", *, stop_on_interrupt=False):
     phase = ev.get("phase", "?")
     if phase == "env":
         say(f"Scratch {ev.get('scratch')} ({ev.get('free_gib')} GiB free), {ev.get('gpus')}x T4 visible.")
@@ -293,6 +298,9 @@ def render_event(ev, api_key=""):
         print(f"  base URL : {ev.get('endpoint')}")
         print(f"  API key  : {api_key}")
         print(f"  model    : {ev['model']}   (context: {ev.get('max_model_len', '?')})")
+        if "self_test_secs" in ev:
+            status_lbl = "ok" if ev.get("self_test_ok") else "failed"
+            print(f"  warm-up  : {status_lbl} ({ev.get('self_test_secs')}s)")
         print("=" * 66)
         if not ev.get("endpoint"):
             say("No public URL this run (tunnel failed inside the kernel). "
@@ -309,8 +317,12 @@ Try it:
 
 Or verify with:  python scripts/check_endpoint.py
 """)
-        say(f"The kernel keeps serving for up to {ev.get('keepalive_min', '?')} min. "
-            "Ctrl-C here does NOT stop it; use `python launch.py stop`.")
+        if stop_on_interrupt:
+            say(f"The kernel keeps serving for up to {ev.get('keepalive_min', '?')} min. "
+                "Ctrl-C here stops the kernel to save GPU quota (use --detach to only detach).")
+        else:
+            say(f"The kernel keeps serving for up to {ev.get('keepalive_min', '?')} min. "
+                "Ctrl-C here detaches only; use `python launch.py stop` to terminate it.")
     elif phase == "heartbeat":
         say(f"Still serving ({ev.get('up_min', '?')} min up) — {ev.get('endpoint', '')}")
     elif phase == "stopped" and (ev.get("cause") or ev.get("tail")):
@@ -565,8 +577,8 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
                 seen_boot = True
                 if ev.get("phase") == "ready" and ev.get("endpoint"):
                     _remember_endpoint(ev["endpoint"], ev.get("model", ""))
-                render_event(ev, api_key)
-                if ev.get("phase") in ("tunnel-url", "ready", "heartbeat") and ev.get("endpoint"):
+                render_event(ev, api_key, stop_on_interrupt=stop_on_interrupt)
+                if ev.get("phase") in ("ready", "heartbeat") and ev.get("endpoint"):
                     chatbot_proc = _ensure_chatbot(chatbot_proc, ev["endpoint"], api_key,
                                                    chatbot_port, log_dir, host=chatbot_host)
                 if opencode_setup and ev.get("phase") == "ready" and ev.get("endpoint"):
@@ -623,19 +635,103 @@ def watch(kernel, topic, api_key="", stop_on_interrupt=False, cleanup=False, log
             _terminate_proc(chatbot_proc)
 
 
+_QUOTA_OR_SLOT_RE = re.compile(r"maximum weekly gpu quota|maximum batch|quota", re.I)
+
+
+def _is_quota_or_slot_error(text: str) -> bool:
+    return bool(_QUOTA_OR_SLOT_RE.search(text or ""))
+
+
+def _resolve_auto_accounts(preferred_profile: str | None = None) -> list[str]:
+    """Return ordered, deduplicated account aliases eligible for GPU auto-failover."""
+    try:
+        from qwen4kaggle.backends import load_accounts_config, select_account
+
+        entries = load_accounts_config()
+        if not entries:
+            return []
+        ordered: list[str] = []
+        skip: set[str] = set()
+        seen_users: set[str] = set()
+        while True:
+            res = select_account(
+                entries,
+                preferred_profile=preferred_profile,
+                busy_users=seen_users,
+                skip_aliases=skip,
+                require_internet=True,
+            )
+            if res.selected is None:
+                break
+            ordered.append(res.selected.alias)
+            skip.add(res.selected.alias)
+            seen_users.add(res.selected.username)
+        return ordered
+    except Exception:
+        # Stdlib fallback when src/ is not installed alongside launch.py.
+        acc_file = Path.home() / ".kaggle_accounts" / "accounts.json"
+        if not acc_file.is_file():
+            return []
+        try:
+            raw = json.loads(acc_file.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, dict):
+            return []
+        ordered: list[str] = []
+        seen_users: set[str] = set()
+        for alias, info in raw.items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("skip_auto") or info.get("internet") is False:
+                continue
+            user = str(info.get("user") or info.get("username") or "")
+            if not user or user in seen_users:
+                continue
+            seen_users.add(user)
+            ordered.append(str(alias))
+        return ordered
+
+
+def _push_serve_kernel(user: str, slug: str, src: str, cache_kernels: list[str]) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "serve_qwen4.py").write_text(src)
+        (td / "kernel-metadata.json").write_text(json.dumps({
+            "id": f"{user}/{slug}",
+            "title": slug,
+            "code_file": "serve_qwen4.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": "true",
+            "enable_gpu": "true",
+            "enable_tpu": "false",
+            "enable_internet": "true",
+            "dataset_sources": [],
+            "competition_sources": [], "kernel_sources": cache_kernels,
+            "model_sources": [],
+        }, indent=1))
+        say(f"Pushing kernel {user}/{slug} (needs GPU T4 x2 — verify the accelerator in the "
+            "kernel UI after push; the kernel fails loudly if it gets fewer than 2 T4s)...")
+        # Pin GPU T4 explicitly: without --accelerator a fresh slug may fall
+        # back to the account default (TPU/CPU), which cannot run the CUDA build.
+        r = kaggle("kernels", "push", "-p", str(td), "--accelerator", "NvidiaTeslaT4")
+        out = (r.stdout or "") + (r.stderr or "")
+        return ("successfully pushed" in out), out
+
+
 def cmd_serve(args):
     global ACC, _RUN_LOG_FH
-    ACC = args.acc
+    auto_mode = args.acc == "auto"
+    ACC = None if auto_mode else args.acc
     log_dir = Path(args.log_dir or os.environ.get("QWEN4_LOG_DIR") or "logs")
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        _RUN_LOG_FH = (log_dir / f"serve-{time.strftime('%Y%m%d-%H%M%S')}-{ACC or 'main'}.log").open("a", encoding="utf-8")
+        _RUN_LOG_FH = (log_dir / f"serve-{time.strftime('%Y%m%d-%H%M%S')}-{args.acc or 'main'}.log").open("a", encoding="utf-8")
         atexit.register(_RUN_LOG_FH.close)
         say(f"Run log: {_RUN_LOG_FH.name}")
     except Exception:
         _RUN_LOG_FH = None
-    check_auth()
-    user = kaggle_username(args.user)
     slug = args.slug or DEFAULT_SLUG
     topic = "q4k-" + uuid.uuid4().hex[:20]
     # Stable key via --api-key/QWEN4_API_KEY/project-local kaggle/api-key.txt
@@ -691,30 +787,48 @@ def cmd_serve(args):
     if n != 1:
         sys.exit(f"{KERNEL_SRC} is missing the __LAUNCHER_CONFIG__ line")
 
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        (td / "serve_qwen4.py").write_text(src)
-        (td / "kernel-metadata.json").write_text(json.dumps({
-            "id": f"{user}/{slug}",
-            "title": slug,
-            "code_file": "serve_qwen4.py",
-            "language": "python",
-            "kernel_type": "script",
-            "is_private": "true",
-            "enable_gpu": "true",
-            "enable_tpu": "false",
-            "enable_internet": "true",
-            "dataset_sources": [],
-            "competition_sources": [], "kernel_sources": (args.cache_kernel or []),
-            "model_sources": [],
-        }, indent=1))
-        say(f"Pushing kernel {user}/{slug} (needs GPU T4 x2 — verify the accelerator in the "
-            "kernel UI after push; the kernel fails loudly if it gets fewer than 2 T4s)...")
-        # Pin GPU T4 explicitly: without --accelerator a fresh slug may fall
-        # back to the account default (TPU/CPU), which cannot run the CUDA build.
-        r = kaggle("kernels", "push", "-p", str(td), "--accelerator", "NvidiaTeslaT4")
-        out = (r.stdout or "") + (r.stderr or "")
-        if "successfully pushed" not in out:
+    cache_kernels = list(args.cache_kernel or [])
+    if auto_mode:
+        candidates = _resolve_auto_accounts(preferred_profile=profile["label"])
+        if not candidates:
+            sys.exit("No eligible accounts found for --acc auto (check ~/.config/qwen4/accounts.toml "
+                     "or ~/.kaggle_accounts/accounts.json).")
+        user = ""
+        pushed = False
+        errors: list[str] = []
+        for alias in candidates:
+            ACC = None if alias == "main" else alias
+            auth_r = kaggle("kernels", "list", "-m", "--page-size", "1")
+            if auth_r.returncode != 0:
+                msg = (auth_r.stderr or auth_r.stdout).strip()
+                say(f"Auto-failover: skipping {alias} (auth failed).")
+                errors.append(f"{alias}: auth failed ({msg[:120]})")
+                continue
+            u_r = kaggle("config", "view")
+            m = re.search(r"username[:=]\s*(\S+)", (u_r.stdout or "") + (u_r.stderr or ""))
+            cand_user = m.group(1).strip("'\"") if (m and m.group(1) not in ("None", "-")) else ""
+            if not cand_user:
+                say(f"Auto-failover: skipping {alias} (could not detect username).")
+                errors.append(f"{alias}: username detection failed")
+                continue
+            ok, out = _push_serve_kernel(cand_user, slug, src, cache_kernels)
+            if ok:
+                user = cand_user
+                pushed = True
+                say(f"Auto-failover: selected {alias} ({user}).")
+                break
+            if _is_quota_or_slot_error(out):
+                say(f"Auto-failover: {alias} ({cand_user}) quota/slot exhausted — trying next account...")
+                errors.append(f"{alias} ({cand_user}): {out.strip()[:160]}")
+                continue
+            sys.exit(f"Push failed on {alias} ({cand_user}):\n{out.strip()}")
+        if not pushed:
+            sys.exit("All candidate accounts exhausted for --acc auto:\n" + "\n".join(errors))
+    else:
+        check_auth()
+        user = kaggle_username(args.user)
+        ok, out = _push_serve_kernel(user, slug, src, cache_kernels)
+        if not ok:
             sys.exit(f"Push failed:\n{out.strip()}")
 
     _state_file_for(ACC).write_text(json.dumps(
@@ -919,7 +1033,7 @@ def main():
 
     s = sub.add_parser("serve", help="push the serving kernel and watch it come up")
     s.add_argument("--user", help="Kaggle username (auto-detected if possible)")
-    s.add_argument("--acc", default=None, help="multi-account alias, e.g. acc3; default: main account (requires KAGGLE_ACC_SCRIPT helper)")
+    s.add_argument("--acc", default=None, help="multi-account alias (e.g. acc3) or 'auto' for quota failover; default: main account (auto-detects kaggle_acc.py or KAGGLE_ACC_SCRIPT)")
     s.add_argument("--slug", default=None, help=f"kernel name (default: {DEFAULT_SLUG})")
     s.add_argument("--context", type=int, default=204800,
                    help="context length (default 204800, measured on T4x2; use 32768 for a quick test)")
@@ -929,8 +1043,8 @@ def main():
     s.add_argument("--ubatch", type=int, default=128)
     s.add_argument("--kv", default="f16", choices=["f16", "q8_0", "q4_0"], help="KV cache type")
     s.add_argument("--keepalive-min", type=int, default=480, help="hard auto-shutdown cap after this many minutes of serving")
-    s.add_argument("--idle-stop-min", type=int, default=0,
-                   help="stop the kernel after this many idle minutes with no requests (default 0 = disabled; set e.g. 15 to save quota)")
+    s.add_argument("--idle-stop-min", type=int, default=30,
+                   help="stop the kernel after this many idle minutes with no requests (default 30 to save quota; 0 disables)")
     s.add_argument("--detach", action="store_true",
                    help="Ctrl-C during serve only detaches the watcher (default: Ctrl-C also stops the kernel)")
     s.add_argument("--keep-on-exit", action="store_true",

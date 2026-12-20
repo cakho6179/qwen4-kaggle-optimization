@@ -5,7 +5,6 @@ Flow: env -> runtime -> tunnel -> weights -> llama-server -> READY ->
 self-test -> keepalive -> auto-shutdown. Progress is published as ntfy
 events (never carrying the API key); see launch.py / notebooks route.
 """
-import collections
 import glob
 import json
 import os
@@ -643,14 +642,29 @@ def main():
                  hint="OOM at startup: lower context_size / batch_size, confirm PLE is on CPU in the log.")
     publish("serving", startup_secs=startup)
 
-    # 6. READY + self-test + keepalive (the last cell keeps running on purpose)
+    # 6. Warm-up / self-test -> READY -> keepalive (the last cell keeps running on purpose)
+    # Run the first-shape CUDA JIT warm-up BEFORE signalling `ready` so external
+    # clients (OpenCode, chatbot, health checks) do not block on a cold 2-3 min pass.
     endpoint = f"{url}/v1" if url else f"http://127.0.0.1:{PORT}/v1 (tunnel failed)"
+    publish("warming-up", startup_secs=startup)
+    self_test_ok = False
+    t_warmup = time.time()
+    try:
+        banner(6, "Self-test", "warm-up generation (first-shape CUDA JIT) through the local API")
+        self_test()
+        self_test_ok = True
+    except Exception as e:
+        log(f"  (self-test failed, server may still work: {e})")
+        publish("self-test-failed", cause=str(e)[:300])
+    self_test_secs = int(time.time() - t_warmup)
+
     log("")
     log("#" * 70)
     log(f"#  READY - the server is live ({elapsed()} after start)")
     log(f"#  ENDPOINT : {endpoint}")
     log(f"#  API KEY  : {CFG['api_key']}   (treat URL+key like a secret)")
     log(f"#  MODEL    : {CFG['model_name']}   (context {CFG['context_size']}, MTP depth {int(CFG.get('mtp_depth') or 0)})")
+    log(f"#  WARM-UP  : {'ok' if self_test_ok else 'failed'} ({self_test_secs}s)")
     log("#" * 70)
     log(f"#  curl {endpoint}/chat/completions \\")
     log(f"#    -H 'Authorization: Bearer {CFG['api_key']}' -H 'Content-Type: application/json' \\")
@@ -658,13 +672,8 @@ def main():
     log(f"#  Serving for up to {CFG['keepalive_min']} min, then this cell exits on its own.")
     log("#" * 70)
     publish("ready", endpoint=(f"{url}/v1" if url else None), model=CFG["model_name"],
-            max_model_len=CFG["context_size"], keepalive_min=CFG["keepalive_min"], startup_secs=startup)
-    try:
-        banner(6, "Self-test", "one short generation through the local API")
-        self_test()
-    except Exception as e:
-        log(f"  (self-test failed, server may still work: {e})")
-        publish("self-test-failed", cause=str(e)[:300])
+            max_model_len=CFG["context_size"], keepalive_min=CFG["keepalive_min"],
+            startup_secs=startup, self_test_ok=self_test_ok, self_test_secs=self_test_secs)
 
     t_serve = time.time()
     last_active = time.time()
